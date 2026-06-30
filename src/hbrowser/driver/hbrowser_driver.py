@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Minimal CDP driver for the Chrome on the browser host (--remote-debugging-port=9222).
+
+Runs on the browser host, invoked over ssh by the client. Talks to Chrome over the
+DevTools WebSocket. For `eval`/`nav`, pass `-` as the argument to read the
+expression/url from stdin — that avoids quote-escaping hell through ssh.
+
+Usage:
+  driver.py targets
+  driver.py nav  <url|->  [target_id]   # navigate (newest page if no id), waits for load
+  driver.py eval <js|->   [target_id]   # eval JS in page, prints JSON result
+  driver.py shot <outfile> [target_id]
+  driver.py title         [target_id]
+  driver.py new  <url>                  # open a fresh tab
+  driver.py close <target_id>
+"""
+import json, sys, urllib.request
+from websocket import create_connection
+
+PORT = 9222
+BASE = f"http://localhost:{PORT}"
+
+
+def http(path, method="GET"):
+    req = urllib.request.Request(BASE + path, method=method)
+    return json.load(urllib.request.urlopen(req, timeout=10))
+
+
+def pages():
+    return [t for t in http("/json/list") if t.get("type") == "page"]
+
+
+def pick(target_id=None):
+    ps = pages()
+    if not ps:
+        sys.exit("no page targets (is Chrome up? `hbrowser up`)")
+    if target_id:
+        for t in ps:
+            if t["id"] == target_id:
+                return t
+        sys.exit(f"target {target_id} not found")
+    return ps[0]  # newest first
+
+
+def arg_or_stdin(val):
+    return sys.stdin.read() if val == "-" else val
+
+
+class CDP:
+    def __init__(self, ws_url):
+        self.ws = create_connection(ws_url, timeout=30, max_size=None)
+        self.i = 0
+
+    def cmd(self, method, **params):
+        self.i += 1
+        self.ws.send(json.dumps({"id": self.i, "method": method, "params": params}))
+        while True:
+            msg = json.loads(self.ws.recv())
+            if msg.get("id") == self.i:
+                if "error" in msg:
+                    sys.exit("CDP error: " + json.dumps(msg["error"]))
+                return msg.get("result", {})
+
+    def wait_event(self, name, limit=400):
+        for _ in range(limit):
+            msg = json.loads(self.ws.recv())
+            if msg.get("method") == name:
+                return msg.get("params", {})
+
+    def close(self):
+        self.ws.close()
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    action = sys.argv[1]
+
+    if action == "targets":
+        for t in pages():
+            print(f'{t["id"]}  {t.get("title","")[:40]:40}  {t["url"]}')
+        return
+
+    if action == "new":
+        d = http(f"/json/new?{sys.argv[2]}", method="PUT")
+        print(d.get("id"), d.get("url"))
+        return
+
+    if action == "close":
+        http(f"/json/close/{sys.argv[2]}")
+        print("closed", sys.argv[2])
+        return
+
+    if action == "title":
+        print(pick(sys.argv[2] if len(sys.argv) > 2 else None).get("title"))
+        return
+
+    if action == "nav":
+        url = arg_or_stdin(sys.argv[2]).strip()
+        t = pick(sys.argv[3] if len(sys.argv) > 3 else None)
+        c = CDP(t["webSocketDebuggerUrl"])
+        c.cmd("Page.enable")
+        c.cmd("Page.navigate", url=url)
+        c.wait_event("Page.loadEventFired")
+        title = c.cmd("Runtime.evaluate", expression="document.title", returnByValue=True)
+        print("loaded:", title["result"].get("value"))
+        c.close()
+        return
+
+    if action == "eval":
+        expr = arg_or_stdin(sys.argv[2])
+        t = pick(sys.argv[3] if len(sys.argv) > 3 else None)
+        c = CDP(t["webSocketDebuggerUrl"])
+        r = c.cmd("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        if "exceptionDetails" in r:
+            sys.exit("JS error: " + r["exceptionDetails"].get("text", "?"))
+        print(json.dumps(r["result"].get("value"), ensure_ascii=False))
+        c.close()
+        return
+
+    if action == "shot":
+        out = sys.argv[2]
+        t = pick(sys.argv[3] if len(sys.argv) > 3 else None)
+        c = CDP(t["webSocketDebuggerUrl"])
+        import base64
+        r = c.cmd("Page.captureScreenshot", format="png")
+        open(out, "wb").write(base64.b64decode(r["data"]))
+        print(out)
+        c.close()
+        return
+
+    sys.exit("unknown action: " + action)
+
+
+if __name__ == "__main__":
+    main()
