@@ -61,11 +61,15 @@ class CDP:
                     sys.exit("CDP error: " + json.dumps(msg["error"]))
                 return msg.get("result", {})
 
-    def wait_event(self, name, limit=400):
-        for _ in range(limit):
-            msg = json.loads(self.ws.recv())
-            if msg.get("method") == name:
-                return msg.get("params", {})
+    def wait_event(self, name, limit=400, settle=10):
+        self.ws.settimeout(settle)  # don't block forever if the event never comes
+        try:
+            for _ in range(limit):
+                msg = json.loads(self.ws.recv())
+                if msg.get("method") == name:
+                    return msg.get("params", {})
+        finally:
+            self.ws.settimeout(30)
 
     def close(self):
         self.ws.close()
@@ -101,7 +105,10 @@ def main():
         c = CDP(t["webSocketDebuggerUrl"])
         c.cmd("Page.enable")
         c.cmd("Page.navigate", url=url)
-        c.wait_event("Page.loadEventFired")
+        try:
+            c.wait_event("Page.loadEventFired")
+        except Exception:
+            pass  # SPAs (x.com, etc.) may never fire a clean load event; the page still renders
         title = c.cmd("Runtime.evaluate", expression="document.title", returnByValue=True)
         print("loaded:", title["result"].get("value"))
         c.close()
@@ -115,6 +122,46 @@ def main():
         if "exceptionDetails" in r:
             sys.exit("JS error: " + r["exceptionDetails"].get("text", "?"))
         print(json.dumps(r["result"].get("value"), ensure_ascii=False))
+        c.close()
+        return
+
+    if action == "click":
+        # real mouse click at the center of <selector> — carries a user gesture
+        # (unlike a JS .click()), so fullscreen/autoplay/etc. work.
+        sel = arg_or_stdin(sys.argv[2])
+        t = pick(sys.argv[3] if len(sys.argv) > 3 else None)
+        c = CDP(t["webSocketDebuggerUrl"])
+        rect = c.cmd("Runtime.evaluate", returnByValue=True, expression=(
+            "(()=>{const e=document.querySelector(" + json.dumps(sel) + ");"
+            "if(!e)return null;const r=e.getBoundingClientRect();"
+            "return {x:r.left+r.width/2,y:r.top+r.height/2}})()"))["result"].get("value")
+        if not rect:
+            sys.exit("selector not found: " + sel)
+        for ev in ("mousePressed", "mouseReleased"):
+            c.cmd("Input.dispatchMouseEvent", type=ev, x=rect["x"], y=rect["y"],
+                  button="left", clickCount=1)
+        print(f'clicked {sel} @ {round(rect["x"])},{round(rect["y"])}')
+        c.close()
+        return
+
+    if action == "key":
+        # send a real key press (carries a user gesture). e.g. `key f` for YT fullscreen.
+        spec = {
+            "f": ("f", "KeyF", 70), "k": ("k", "KeyK", 75), "j": ("j", "KeyJ", 74),
+            "l": ("l", "KeyL", 76), "m": ("m", "KeyM", 77), "space": (" ", "Space", 32),
+            "Escape": ("Escape", "Escape", 27), "ArrowRight": ("ArrowRight", "ArrowRight", 39),
+            "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37),
+        }
+        name = sys.argv[2]
+        key, code, vk = spec.get(name, (name, name, 0))
+        t = pick(sys.argv[3] if len(sys.argv) > 3 else None)
+        c = CDP(t["webSocketDebuggerUrl"])
+        text = key if len(key) == 1 else ""
+        c.cmd("Input.dispatchKeyEvent", type="keyDown", key=key, code=code,
+              windowsVirtualKeyCode=vk, text=text)
+        c.cmd("Input.dispatchKeyEvent", type="keyUp", key=key, code=code,
+              windowsVirtualKeyCode=vk)
+        print("key:", name)
         c.close()
         return
 
