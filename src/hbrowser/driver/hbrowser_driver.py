@@ -7,6 +7,7 @@ expression/url from stdin — that avoids quote-escaping hell through ssh.
 
 Usage:
   driver.py targets
+  driver.py cookies [url] [target_id]  # dump cookies (incl HttpOnly) as JSON; url filters by domain
   driver.py nav  <url|->  [target_id]   # navigate (newest page if no id), waits for load
   driver.py eval <js|->   [target_id]   # eval JS in page, prints JSON result
   driver.py shot <outfile> [target_id]
@@ -162,6 +163,19 @@ def main():
         c.cmd("Input.dispatchKeyEvent", type="keyUp", key=key, code=code,
               windowsVirtualKeyCode=vk)
         print("key:", name)
+        c.close()
+        return
+
+    if action == "cookies":
+        # dump cookies (incl. HttpOnly) via CDP. `driver.py cookies [url] [target_id]`.
+        # url filters by domain (Network.getCookies urls=[...]); '-' or empty means every
+        # cookie of the current frame. Prints JSON [{name,value,domain,...}].
+        url = sys.argv[2] if len(sys.argv) > 2 else ""
+        t = pick(sys.argv[3] if len(sys.argv) > 3 else None)
+        c = CDP(t["webSocketDebuggerUrl"])
+        params = {"urls": [url]} if url and url != "-" else {}
+        r = c.cmd("Network.getCookies", **params)
+        print(json.dumps(r.get("cookies", []), ensure_ascii=False))
         c.close()
         return
 
