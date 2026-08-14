@@ -15,11 +15,14 @@ Usage:
   driver.py new  <url>                  # open a fresh tab
   driver.py close <target_id>
 """
-import json, sys, urllib.request
+import json, os, sys, urllib.request
 from websocket import create_connection
 
 PORT = 9222
 BASE = f"http://localhost:{PORT}"
+# ws recv/connect timeout; long `eval` loops (bulk fetch) need more than the
+# old hardcoded 30s — override per-call with HBROWSER_CDP_TIMEOUT
+TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
 
 
 def http(path, method="GET"):
@@ -49,7 +52,7 @@ def arg_or_stdin(val):
 
 class CDP:
     def __init__(self, ws_url):
-        self.ws = create_connection(ws_url, timeout=30, max_size=None)
+        self.ws = create_connection(ws_url, timeout=TIMEOUT, max_size=None)
         self.i = 0
 
     def cmd(self, method, **params):
@@ -70,7 +73,7 @@ class CDP:
                 if msg.get("method") == name:
                     return msg.get("params", {})
         finally:
-            self.ws.settimeout(30)
+            self.ws.settimeout(TIMEOUT)
 
     def close(self):
         self.ws.close()
