@@ -27,7 +27,13 @@ TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
 
 def http(path, method="GET"):
     req = urllib.request.Request(BASE + path, method=method)
-    return json.load(urllib.request.urlopen(req, timeout=10))
+    raw = urllib.request.urlopen(req, timeout=10).read().decode()
+    # /json/close/<id> answers plain text ("Target is closing"), not JSON: without
+    # this, `close` closes the tab and still dies with a JSONDecodeError.
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {"raw": raw}
 
 
 def pages():
