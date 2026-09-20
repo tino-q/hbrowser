@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -238,9 +239,21 @@ def process_cmdline(pid: int) -> list[str]:
     return [part.decode(errors="replace") for part in raw.split(b"\0") if part]
 
 
+def process_arguments(pid: int) -> list[str]:
+    arguments = process_cmdline(pid)
+    if len(arguments) == 1:
+        try:
+            arguments = shlex.split(arguments[0])
+        except ValueError:
+            return []
+    return arguments
+
+
 def process_matches(pid: int, port: int, data_dir: str) -> bool:
-    command = " ".join(process_cmdline(pid))
-    return f"--remote-debugging-port={port}" in command and f"--user-data-dir={data_dir}" in command
+    arguments = process_arguments(pid)
+    executable = Path(arguments[0]).name.lower() if arguments else ""
+    is_chrome = "chrome" in executable or "chromium" in executable
+    return is_chrome and f"--remote-debugging-port={port}" in arguments and f"--user-data-dir={data_dir}" in arguments
 
 
 def inspect_process(port: int, data_dir: str) -> tuple[str, int | None, list[int]]:
@@ -346,9 +359,46 @@ def browser_connection(port: int) -> CDP:
     return CDP(version["webSocketDebuggerUrl"])
 
 
+SINGLETON_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+
+
+def profile_lock_state(data_dir: str) -> str:
+    directory = Path(data_dir)
+    existing = [directory / name for name in SINGLETON_FILES if os.path.lexists(directory / name)]
+    if not existing:
+        return "free"
+    lock = directory / "SingletonLock"
+    if not lock.is_symlink():
+        return "unknown" if os.path.lexists(lock) else "stale"
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return "unknown"
+    match = re.search(r"-(\d+)$", target)
+    if not match:
+        return "unknown"
+    pid = int(match.group(1))
+    if not pid_alive(pid):
+        return "stale"
+    arguments = process_arguments(pid)
+    executable = Path(arguments[0]).name.lower() if arguments else ""
+    if ("chrome" in executable or "chromium" in executable) and f"--user-data-dir={data_dir}" in arguments:
+        return "live"
+    return "stale"
+
+
 def profile_locked(data_dir: str) -> bool:
-    path = Path(data_dir)
-    return any(os.path.lexists(path / name) for name in ("SingletonLock", "SingletonSocket"))
+    return profile_lock_state(data_dir) in ("live", "unknown")
+
+
+def clear_stale_profile_locks(data_dir: str) -> None:
+    if profile_lock_state(data_dir) != "stale":
+        return
+    directory = Path(data_dir)
+    for name in SINGLETON_FILES:
+        path = directory / name
+        if os.path.lexists(path) and not path.is_dir():
+            path.unlink()
 
 
 def pid_alive(pid: int) -> bool:
@@ -384,11 +434,17 @@ def stop_instance(record: dict, force: bool = False) -> None:
         raise HBrowserError(f"conflict: port {record['port']} is owned by unexpected PID(s) {pids_text(pids)}; refusing to stop it")
     version = browser_version(int(record["port"]))
     if version is not None:
-        connection = browser_connection(int(record["port"]))
+        connection = None
         try:
+            connection = browser_connection(int(record["port"]))
             connection.cmd("Browser.close")
+        except Exception as exc:
+            if not force:
+                raise HBrowserError(f"could not close Chrome PID {pid} through CDP: {exc}") from exc
         finally:
-            connection.close()
+            if connection is not None:
+                with contextlib.suppress(Exception):
+                    connection.close()
     elif not force:
         raise HBrowserError(f"Chrome PID {pid} owns the expected profile but CDP is unavailable; only up --force may terminate it")
     if wait_for(lambda: fully_stopped(int(pid), record), STOP_TIMEOUT):
@@ -412,8 +468,11 @@ def start_instance(record: dict) -> None:
         raise HBrowserError(f"Chrome PID {pid} owns the expected profile but CDP is not responding; use up --force")
     if state == "conflict":
         raise HBrowserError(f"conflict: port {port} is owned by unexpected PID(s) {pids_text(pids)}; refusing to start")
-    if profile_locked(record["data_dir"]):
+    lock_state = profile_lock_state(record["data_dir"])
+    if lock_state in ("live", "unknown"):
         raise HBrowserError(f"profile is locked without a verified listener: {record['data_dir']}")
+    if lock_state == "stale":
+        clear_stale_profile_locks(record["data_dir"])
     directory = Path(record["data_dir"])
     ensure_private_dir(directory)
     log_dir = state_dir() / "logs"

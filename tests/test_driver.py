@@ -192,6 +192,11 @@ class ProcessTests(IsolatedTest):
         self.fake_proc(args=[command])
         self.assertEqual(cdp.inspect_process(9223, str(cdp.profile_root() / "alpha")), ("owned", 123, [123]))
 
+    def test_rejects_profile_with_common_prefix(self):
+        command = f"chrome --remote-debugging-port=9223 --user-data-dir={cdp.profile_root() / 'alpha-other'}"
+        self.fake_proc(args=[command])
+        self.assertEqual(cdp.inspect_process(9223, str(cdp.profile_root() / "alpha")), ("conflict", None, [123]))
+
     def test_detects_conflicting_process(self):
         self.fake_proc(args=["python", "server.py"])
         self.assertEqual(cdp.inspect_process(9223, str(cdp.profile_root() / "alpha")), ("conflict", None, [123]))
@@ -218,6 +223,31 @@ class ProcessTests(IsolatedTest):
         with mock.patch.object(cdp, "inspect_process", return_value=("owned", 8, [8])), mock.patch.object(cdp, "browser_version", return_value=None):
             with self.assertRaisesRegex(cdp.HBrowserError, "not responding"):
                 cdp.verified_instance(self.record())
+
+
+class ProfileLockTests(IsolatedTest):
+    def test_stale_chrome_locks_are_removed_for_recovery(self):
+        profile = cdp.profile_root() / "alpha"
+        profile.mkdir(parents=True)
+        os.symlink("host-999999", profile / "SingletonLock")
+        os.symlink("/tmp/stale-socket", profile / "SingletonSocket")
+        os.symlink("stale-cookie", profile / "SingletonCookie")
+        with mock.patch.object(cdp, "pid_alive", return_value=False):
+            self.assertEqual(cdp.profile_lock_state(str(profile)), "stale")
+            cdp.clear_stale_profile_locks(str(profile))
+        for name in cdp.SINGLETON_FILES:
+            self.assertFalse(os.path.lexists(profile / name))
+
+    def test_live_chrome_lock_is_preserved(self):
+        profile = cdp.profile_root() / "alpha"
+        profile.mkdir(parents=True)
+        lock = profile / "SingletonLock"
+        os.symlink("host-123", lock)
+        arguments = ["chrome", f"--user-data-dir={profile}"]
+        with mock.patch.object(cdp, "pid_alive", return_value=True), mock.patch.object(cdp, "process_arguments", return_value=arguments):
+            self.assertEqual(cdp.profile_lock_state(str(profile)), "live")
+            cdp.clear_stale_profile_locks(str(profile))
+        self.assertTrue(os.path.lexists(lock))
 
 
 class ManifestTests(IsolatedTest):
@@ -342,6 +372,28 @@ class LifecycleTests(IsolatedTest):
              mock.patch.object(cdp, "signal_validated") as send_signal:
             cdp.stop_instance(record, force=True)
         send_signal.assert_called_once_with(42, record, cdp.signal.SIGTERM)
+
+    def test_force_escalates_when_browser_close_transport_fails(self):
+        record = self.record()
+        connection = mock.Mock()
+        connection.cmd.side_effect = OSError("socket closed")
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
+             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
+             mock.patch.object(cdp, "browser_connection", return_value=connection), \
+             mock.patch.object(cdp, "wait_for", side_effect=[False, True]), \
+             mock.patch.object(cdp, "signal_validated") as send_signal:
+            cdp.stop_instance(record, force=True)
+        send_signal.assert_called_once_with(42, record, cdp.signal.SIGTERM)
+
+    def test_non_force_reports_browser_close_transport_failure(self):
+        record = self.record()
+        connection = mock.Mock()
+        connection.cmd.side_effect = OSError("socket closed")
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
+             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
+             mock.patch.object(cdp, "browser_connection", return_value=connection):
+            with self.assertRaisesRegex(cdp.HBrowserError, "could not close"):
+                cdp.stop_instance(record)
 
     def test_focus_only_activates_while_maximize_targets_exact_window(self):
         record = self.record()
