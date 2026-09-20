@@ -1,0 +1,378 @@
+import contextlib
+import importlib.util
+import io
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest import mock
+
+MODULE_PATH = Path(__file__).parents[1] / "src" / "hbrowser" / "driver" / "hbrowser_driver.py"
+spec = importlib.util.spec_from_file_location("hbrowser_driver", MODULE_PATH)
+cdp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cdp)
+
+
+def concurrent_create(name, state, profiles, ready, go):
+    os.environ["HBROWSER_STATE_DIR"] = state
+    os.environ["HBROWSER_PROFILE_ROOT"] = profiles
+    ready.put(True)
+    go.wait()
+    with mock.patch.object(cdp, "start_instance"):
+        cdp.create_context(name)
+
+
+class IsolatedTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.env = mock.patch.dict(os.environ, {
+            "HBROWSER_STATE_DIR": str(root / "state"),
+            "HBROWSER_PROFILE_ROOT": str(root / "profiles"),
+            "HBROWSER_DEFAULT_DATA_DIR": "/srv/hbrowser/default-profile",
+        }, clear=False)
+        self.env.start()
+        os.environ.pop("HBROWSER_PORT", None)
+        os.environ.pop("HBROWSER_CONTEXT", None)
+
+    def tearDown(self):
+        self.env.stop()
+        self.temp.cleanup()
+
+    def record(self, name="alpha", active=True, port=9223):
+        return {
+            "display_name": name.title(), "port": port,
+            "data_dir": str(cdp.profile_root() / name), "active": active,
+            "description": "test",
+        }
+
+
+class NameAndSelectionTests(IsolatedTest):
+    def test_protocol_version_is_available_without_a_context(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cdp.main(["protocol-version"]), 0)
+        self.assertEqual(output.getvalue(), "1\n")
+
+    def test_names_are_case_insensitive(self):
+        self.assertEqual(cdp.normalize_name("AlPha_2-X"), "alpha_2-x")
+
+    def test_invalid_names(self):
+        for value in ("", "2alpha", "with space", "\u00e1", "a" * 33, "a/b"):
+            with self.subTest(value=value), self.assertRaises(cdp.HBrowserError):
+                cdp.normalize_name(value)
+
+    def test_context_precedence(self):
+        self.assertEqual(cdp.select_context(None, {}), ("default", False))
+        self.assertEqual(cdp.select_context(None, {"HBROWSER_CONTEXT": "ALPHA"}), ("alpha", True))
+        self.assertEqual(cdp.select_context("Other", {"HBROWSER_CONTEXT": "alpha"}), ("other", True))
+
+    def test_default_is_exact_legacy_profile(self):
+        self.assertEqual(cdp.default_context()["port"], 9222)
+        self.assertEqual(cdp.default_context()["data_dir"], "/srv/hbrowser/default-profile")
+
+    def test_default_accepts_port_override(self):
+        with mock.patch.dict(os.environ, {"HBROWSER_PORT": "9333"}):
+            self.assertEqual(cdp.default_context()["port"], 9333)
+            cdp.reject_named_port_override("default")
+
+    def test_named_context_rejects_port_override(self):
+        with self.assertRaisesRegex(cdp.HBrowserError, "only for context 'default'"):
+            cdp.reject_named_port_override("alpha", {"HBROWSER_PORT": "9222"})
+
+
+class RegistryTests(IsolatedTest):
+    def test_atomic_registry_write_and_private_modes(self):
+        data = {"version": 1, "contexts": {"alpha": self.record()}}
+        cdp.save_registry(data)
+        self.assertEqual(cdp.load_registry(), data)
+        self.assertEqual(stat.S_IMODE(cdp.registry_path().stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(cdp.state_dir().stat().st_mode), 0o700)
+        self.assertEqual(list(cdp.state_dir().glob(".contexts.*")), [])
+
+    def test_missing_registry_recovers_empty(self):
+        self.assertEqual(cdp.load_registry(), {"version": 1, "contexts": {}})
+
+    def test_invalid_registry_fails_actionably(self):
+        cdp.ensure_private_dir(cdp.state_dir())
+        cdp.registry_path().write_text("{")
+        with self.assertRaisesRegex(cdp.HBrowserError, "cannot read context registry"):
+            cdp.load_registry()
+
+    def test_port_allocation_never_reuses_tombstone(self):
+        registry = {"version": 1, "contexts": {"old": self.record("old", False, 9223)}}
+        with mock.patch.object(cdp, "port_is_free", return_value=True):
+            self.assertEqual(cdp.allocate_port(registry), 9224)
+
+    def test_port_allocation_skips_occupied(self):
+        with mock.patch.object(cdp, "port_is_free", side_effect=lambda port: port != 9223):
+            self.assertEqual(cdp.allocate_port(cdp.empty_registry()), 9224)
+
+    def test_concurrent_creates_allocate_different_ports(self):
+        ready = multiprocessing.Queue()
+        go = multiprocessing.Event()
+        args = (str(cdp.state_dir()), str(cdp.profile_root()), ready, go)
+        processes = [multiprocessing.Process(target=concurrent_create, args=(name, *args)) for name in ("one", "two")]
+        for process in processes:
+            process.start()
+        ready.get(timeout=5); ready.get(timeout=5); go.set()
+        for process in processes:
+            process.join(5)
+            self.assertEqual(process.exitcode, 0)
+        ports = {item["port"] for item in cdp.load_registry()["contexts"].values()}
+        self.assertEqual(ports, {9223, 9224})
+
+    def test_create_alpha_has_initial_manifest_and_deterministic_path(self):
+        with mock.patch.object(cdp, "start_instance"):
+            first = cdp.create_context("Alpha")
+            second = cdp.create_context("alpha")
+        self.assertEqual(first["port"], second["port"])
+        self.assertEqual(first["data_dir"], str(cdp.profile_root() / "alpha"))
+        self.assertEqual(first["description"], "")
+        self.assertNotIn("expected_sessions", first)
+        self.assertTrue(Path(first["data_dir"]).is_dir())
+
+    def test_create_and_remove_reject_default(self):
+        with self.assertRaises(cdp.HBrowserError): cdp.create_context("default")
+        with self.assertRaises(cdp.HBrowserError): cdp.remove_context("DEFAULT")
+
+    def test_remove_tombstones_without_deleting_profile(self):
+        record = self.record()
+        profile = Path(record["data_dir"])
+        profile.mkdir(parents=True)
+        marker = profile / "Cookies"
+        marker.write_text("opaque")
+        cdp.save_registry({"version": 1, "contexts": {"alpha": record}})
+        with mock.patch.object(cdp, "stop_instance"):
+            cdp.remove_context("alpha")
+        self.assertFalse(cdp.load_registry()["contexts"]["alpha"]["active"])
+        self.assertEqual(marker.read_text(), "opaque")
+
+    def test_failed_stop_does_not_tombstone(self):
+        cdp.save_registry({"version": 1, "contexts": {"alpha": self.record()}})
+        with mock.patch.object(cdp, "stop_instance", side_effect=cdp.HBrowserError("stuck")):
+            with self.assertRaises(cdp.HBrowserError): cdp.remove_context("alpha")
+        self.assertTrue(cdp.load_registry()["contexts"]["alpha"]["active"])
+
+
+    def test_failed_start_keeps_reserved_context_for_recovery(self):
+        with mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("launch failed")):
+            with self.assertRaises(cdp.HBrowserError):
+                cdp.create_context("recoverable")
+        record = cdp.load_registry()["contexts"]["recoverable"]
+        self.assertEqual(record["port"], 9223)
+        self.assertTrue(record["active"])
+
+
+class ProcessTests(IsolatedTest):
+    def fake_proc(self, port=9223, pid=123, args=None):
+        root = Path(self.temp.name) / "proc"
+        (root / "net").mkdir(parents=True)
+        (root / str(pid) / "fd").mkdir(parents=True)
+        inode = "555"
+        header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode"
+        row = f"0: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 {inode}"
+        (root / "net/tcp").write_text(header + "\n" + row + "\n")
+        (root / "net/tcp6").write_text(header + "\n")
+        os.symlink(f"socket:[{inode}]", root / str(pid) / "fd/4")
+        args = args or ["chrome", f"--remote-debugging-port={port}", f"--user-data-dir={cdp.profile_root() / 'alpha'}"]
+        (root / str(pid) / "cmdline").write_bytes(b"\0".join(part.encode() for part in args) + b"\0")
+        os.environ["HBROWSER_PROC_ROOT"] = str(root)
+        self.addCleanup(os.environ.pop, "HBROWSER_PROC_ROOT", None)
+        return root
+
+    def test_detects_expected_process(self):
+        self.fake_proc()
+        self.assertEqual(cdp.inspect_process(9223, str(cdp.profile_root() / "alpha")), ("owned", 123, [123]))
+
+    def test_detects_chrome_rewritten_single_argument_cmdline(self):
+        command = f"chrome --remote-debugging-port=9223 --user-data-dir={cdp.profile_root() / 'alpha'}"
+        self.fake_proc(args=[command])
+        self.assertEqual(cdp.inspect_process(9223, str(cdp.profile_root() / "alpha")), ("owned", 123, [123]))
+
+    def test_detects_conflicting_process(self):
+        self.fake_proc(args=["python", "server.py"])
+        self.assertEqual(cdp.inspect_process(9223, str(cdp.profile_root() / "alpha")), ("conflict", None, [123]))
+
+    def test_detects_free_port(self):
+        root = Path(self.temp.name) / "proc-empty"
+        (root / "net").mkdir(parents=True)
+        (root / "net/tcp").write_text("header\n")
+        (root / "net/tcp6").write_text("header\n")
+        os.environ["HBROWSER_PROC_ROOT"] = str(root)
+        self.addCleanup(os.environ.pop, "HBROWSER_PROC_ROOT", None)
+        self.assertEqual(cdp.inspect_process(9223, "x"), ("down", None, []))
+
+    def test_verification_rejects_conflict_before_http(self):
+        with mock.patch.object(cdp, "inspect_process", return_value=("conflict", None, [9])), mock.patch.object(cdp, "browser_version") as http:
+            with self.assertRaisesRegex(cdp.HBrowserError, "conflict"):
+                cdp.verified_instance(self.record())
+            http.assert_not_called()
+
+    def test_verification_distinguishes_down_and_unhealthy(self):
+        with mock.patch.object(cdp, "inspect_process", return_value=("down", None, [])):
+            with self.assertRaisesRegex(cdp.HBrowserError, "down"):
+                cdp.verified_instance(self.record())
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 8, [8])), mock.patch.object(cdp, "browser_version", return_value=None):
+            with self.assertRaisesRegex(cdp.HBrowserError, "not responding"):
+                cdp.verified_instance(self.record())
+
+
+class ManifestTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.registry = {"version": 1, "contexts": {"alpha": self.record()}}
+        cdp.save_registry(self.registry)
+
+    def test_description_persists(self):
+        cdp.update_description("ALPHA", "Shared team profile")
+        record = cdp.load_registry()["contexts"]["alpha"]
+        self.assertEqual(record["description"], "Shared team profile")
+
+
+    def test_show_manifest_does_not_inspect_browser(self):
+        with mock.patch.object(cdp, "inspect_process") as inspect, contextlib.redirect_stdout(io.StringIO()) as output:
+            cdp.show_context("alpha")
+        inspect.assert_not_called()
+        shown = json.loads(output.getvalue())
+        self.assertEqual(shown["description"], "test")
+        self.assertNotIn("expected_sessions", shown)
+
+
+    def test_list_exposes_manifest_summary_and_hides_tombstones_by_default(self):
+        alpha = self.record("alpha")
+        alpha["description"] = "Personal profile for the example account"
+        old = self.record("old", active=False, port=9224)
+        cdp.save_registry({"version": 1, "contexts": {"alpha": alpha, "old": old}})
+        with mock.patch.object(cdp, "context_state", return_value="down"), contextlib.redirect_stdout(io.StringIO()) as output:
+            cdp.list_contexts()
+        text = output.getvalue()
+        self.assertIn("default\t9222\tdown\t/srv/hbrowser/default-profile\tdescription=Default profile on the physical screen.", text)
+        self.assertIn("description=Personal profile for the example account", text)
+        self.assertNotIn("old\t", text)
+        with mock.patch.object(cdp, "context_state", return_value="down"), contextlib.redirect_stdout(io.StringIO()) as output:
+            cdp.list_contexts(include_all=True)
+        self.assertIn("old\t9224\tinactive", output.getvalue())
+
+
+class OutputCompatibilityTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.record_value = self.record()
+        self.targets = [
+            {"id": "ABCDEF1234567890", "title": "Inbox", "url": "https://www.example.com/v2/", "type": "page", "webSocketDebuggerUrl": "ws://page"},
+            {"id": "XYZ", "title": "A" * 45, "url": "https://example.com/", "type": "page", "webSocketDebuggerUrl": "ws://page2"},
+        ]
+
+    def capture(self, action, args):
+        output = io.StringIO()
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), mock.patch.object(cdp, "pages", return_value=self.targets), contextlib.redirect_stdout(output):
+            cdp.perform_action(self.record_value, action, args)
+        return output.getvalue()
+
+    def test_targets_output_is_byte_compatible(self):
+        expected = "ABCDEF1234567890  Inbox                                     https://www.example.com/v2/\nXYZ  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  https://example.com/\n"
+        self.assertEqual(self.capture("targets", []), expected)
+        self.assertEqual(expected.splitlines()[0].split()[0], "ABCDEF1234567890")
+
+    def test_open_output_is_byte_compatible(self):
+        output = io.StringIO()
+        result = {"id": "ABCDEF1234567890", "url": "https://x.com/home"}
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), mock.patch.object(cdp, "http", return_value=result), contextlib.redirect_stdout(output):
+            cdp.perform_action(self.record_value, "new", ["https://x.com/home"])
+        self.assertEqual(output.getvalue(), "ABCDEF1234567890 https://x.com/home\n")
+        self.assertEqual(output.getvalue().split()[0], "ABCDEF1234567890")
+
+    def test_screenshot_paths_are_unique_and_private(self):
+        first, second = cdp.new_screenshot_path(), cdp.new_screenshot_path()
+        self.assertNotEqual(first, second)
+        self.assertEqual(Path(first).parent, cdp.state_dir() / "shots")
+        self.assertEqual(stat.S_IMODE(Path(first).parent.stat().st_mode), 0o700)
+
+
+
+class FakeConnection:
+    def __init__(self, replies=None):
+        self.replies = replies or {}
+        self.calls = []
+        self.closed = False
+
+    def cmd(self, method, **params):
+        self.calls.append((method, params))
+        return self.replies.get(method, {})
+
+    def close(self):
+        self.closed = True
+
+
+class LifecycleTests(IsolatedTest):
+    def test_clean_stop_uses_browser_close_and_waits_for_all_conditions(self):
+        record = self.record()
+        connection = FakeConnection()
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
+             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
+             mock.patch.object(cdp, "browser_connection", return_value=connection), \
+             mock.patch.object(cdp, "wait_for", return_value=True) as wait:
+            cdp.stop_instance(record)
+        self.assertEqual(connection.calls, [("Browser.close", {})])
+        self.assertTrue(connection.closed)
+        wait.assert_called_once()
+
+    def test_clean_stop_timeout_does_not_signal_without_force(self):
+        record = self.record()
+        connection = FakeConnection()
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
+             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
+             mock.patch.object(cdp, "browser_connection", return_value=connection), \
+             mock.patch.object(cdp, "wait_for", return_value=False), \
+             mock.patch.object(cdp, "signal_validated") as send_signal:
+            with self.assertRaisesRegex(cdp.HBrowserError, "did not stop cleanly"):
+                cdp.stop_instance(record)
+        send_signal.assert_not_called()
+
+    def test_force_escalates_only_through_validated_pid(self):
+        record = self.record()
+        connection = FakeConnection()
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
+             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
+             mock.patch.object(cdp, "browser_connection", return_value=connection), \
+             mock.patch.object(cdp, "wait_for", side_effect=[False, True]), \
+             mock.patch.object(cdp, "signal_validated") as send_signal:
+            cdp.stop_instance(record, force=True)
+        send_signal.assert_called_once_with(42, record, cdp.signal.SIGTERM)
+
+    def test_focus_only_activates_while_maximize_targets_exact_window(self):
+        record = self.record()
+        target = {"id": "T", "type": "page", "webSocketDebuggerUrl": "ws://page", "url": "x"}
+        focus = FakeConnection({"Browser.getWindowForTarget": {"windowId": 7}})
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+             mock.patch.object(cdp, "pick", return_value=target), \
+             mock.patch.object(cdp, "browser_connection", return_value=focus), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cdp.perform_action(record, "focus", ["T"])
+        self.assertEqual(focus.calls, [("Target.activateTarget", {"targetId": "T"})])
+
+        maximize = FakeConnection({"Browser.getWindowForTarget": {"windowId": 7}})
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+             mock.patch.object(cdp, "pick", return_value=target), \
+             mock.patch.object(cdp, "browser_connection", return_value=maximize), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cdp.perform_action(record, "maximize", ["T"])
+        self.assertEqual(maximize.calls, [
+            ("Target.activateTarget", {"targetId": "T"}),
+            ("Browser.getWindowForTarget", {"targetId": "T"}),
+            ("Browser.setWindowBounds", {"windowId": 7, "bounds": {"windowState": "maximized"}}),
+        ])
+
+    def test_status_reports_verified_process_with_dead_cdp(self):
+        cdp.save_registry({"version": 1, "contexts": {"alpha": self.record()}})
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
+             mock.patch.object(cdp, "browser_version", return_value=None):
+            with self.assertRaisesRegex(cdp.HBrowserError, "PID 42.*not responding"):
+                cdp.lifecycle("alpha", "status")
+
+
+if __name__ == "__main__":
+    unittest.main()
