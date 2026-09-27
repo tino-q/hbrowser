@@ -56,6 +56,14 @@ class NameAndSelectionTests(IsolatedTest):
             self.assertEqual(cdp.main(["protocol-version"]), 0)
         self.assertEqual(output.getvalue(), "1\n")
 
+    def test_unknown_or_inactive_context_never_falls_back_to_default(self):
+        cdp.save_registry({"version": 1, "contexts": {"old": self.record("old", active=False)}})
+        for name in ("unknown", "old"):
+            with self.subTest(name=name), mock.patch.object(cdp, "perform_action") as action, \
+                 contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cdp.main(["-c", name, "targets"]), 1)
+                action.assert_not_called()
+
     def test_names_are_case_insensitive(self):
         self.assertEqual(cdp.normalize_name("AlPha_2-X"), "alpha_2-x")
 
@@ -90,6 +98,15 @@ class RegistryTests(IsolatedTest):
         self.assertEqual(cdp.load_registry(), data)
         self.assertEqual(stat.S_IMODE(cdp.registry_path().stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(cdp.state_dir().stat().st_mode), 0o700)
+        self.assertEqual(list(cdp.state_dir().glob(".contexts.*")), [])
+
+    def test_failed_replace_preserves_existing_registry(self):
+        original = {"version": 1, "contexts": {"alpha": self.record()}}
+        cdp.save_registry(original)
+        with mock.patch.object(cdp.os, "replace", side_effect=OSError("disk failed")):
+            with self.assertRaisesRegex(OSError, "disk failed"):
+                cdp.save_registry({"version": 1, "contexts": {}})
+        self.assertEqual(cdp.load_registry(), original)
         self.assertEqual(list(cdp.state_dir().glob(".contexts.*")), [])
 
     def test_missing_registry_recovers_empty(self):
@@ -305,7 +322,6 @@ class OutputCompatibilityTests(IsolatedTest):
     def test_targets_output_is_byte_compatible(self):
         expected = "ABCDEF1234567890  Inbox                                     https://www.example.com/v2/\nXYZ  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  https://example.com/\n"
         self.assertEqual(self.capture("targets", []), expected)
-        self.assertEqual(expected.splitlines()[0].split()[0], "ABCDEF1234567890")
 
     def test_open_output_is_byte_compatible(self):
         output = io.StringIO()
@@ -313,7 +329,6 @@ class OutputCompatibilityTests(IsolatedTest):
         with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), mock.patch.object(cdp, "http", return_value=result), contextlib.redirect_stdout(output):
             cdp.perform_action(self.record_value, "new", ["https://x.com/home"])
         self.assertEqual(output.getvalue(), "ABCDEF1234567890 https://x.com/home\n")
-        self.assertEqual(output.getvalue().split()[0], "ABCDEF1234567890")
 
     def test_screenshot_paths_are_unique_and_private(self):
         first, second = cdp.new_screenshot_path(), cdp.new_screenshot_path()
@@ -341,10 +356,20 @@ class LifecycleTests(IsolatedTest):
     def test_clean_stop_uses_browser_close_and_waits_for_all_conditions(self):
         record = self.record()
         connection = FakeConnection()
+        def wait_for_release(predicate, timeout):
+            for alive, free, locked, expected in ((True, True, False, False),
+                                                  (False, False, False, False),
+                                                  (False, True, True, False),
+                                                  (False, True, False, True)):
+                with mock.patch.object(cdp, "pid_alive", return_value=alive), \
+                     mock.patch.object(cdp, "port_is_free", return_value=free), \
+                     mock.patch.object(cdp, "profile_locked", return_value=locked):
+                    self.assertEqual(predicate(), expected)
+            return True
         with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
              mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
              mock.patch.object(cdp, "browser_connection", return_value=connection), \
-             mock.patch.object(cdp, "wait_for", return_value=True) as wait:
+             mock.patch.object(cdp, "wait_for", side_effect=wait_for_release) as wait:
             cdp.stop_instance(record)
         self.assertEqual(connection.calls, [("Browser.close", {})])
         self.assertTrue(connection.closed)
@@ -362,7 +387,7 @@ class LifecycleTests(IsolatedTest):
                 cdp.stop_instance(record)
         send_signal.assert_not_called()
 
-    def test_force_escalates_only_through_validated_pid(self):
+    def test_force_sends_sigterm_after_clean_stop_timeout(self):
         record = self.record()
         connection = FakeConnection()
         with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
@@ -372,6 +397,17 @@ class LifecycleTests(IsolatedTest):
              mock.patch.object(cdp, "signal_validated") as send_signal:
             cdp.stop_instance(record, force=True)
         send_signal.assert_called_once_with(42, record, cdp.signal.SIGTERM)
+
+    def test_force_refuses_to_signal_a_reused_pid(self):
+        record = self.record()
+        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
+             mock.patch.object(cdp, "browser_version", return_value=None), \
+             mock.patch.object(cdp, "wait_for", return_value=False), \
+             mock.patch.object(cdp, "process_matches", return_value=False), \
+             mock.patch.object(cdp.os, "kill") as kill:
+            with self.assertRaisesRegex(cdp.HBrowserError, "changed identity"):
+                cdp.stop_instance(record, force=True)
+            kill.assert_not_called()
 
     def test_force_escalates_when_browser_close_transport_fails(self):
         record = self.record()
