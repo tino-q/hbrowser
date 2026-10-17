@@ -31,7 +31,7 @@ from websocket import create_connection
 
 DEFAULT_PORT = 9222
 FIRST_NAMED_PORT = 9223
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 7
 DEFAULT_DESCRIPTION = "Default profile on the physical screen."
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
@@ -240,7 +240,9 @@ def display_in_use(number: int) -> bool:
 
 
 def allocate_display(registry: dict, first: int = FIRST_DISPLAY, last: int = LAST_DISPLAY) -> int:
+    # A display turned off with `set-display --off` stays reserved for its context.
     reserved = {display_number(item) for item in registry["contexts"].values()}
+    reserved |= {int(item["retired_display"].lstrip(":")) for item in registry["contexts"].values() if item.get("retired_display")}
     for number in range(first, last + 1):
         if number not in reserved and not display_in_use(number) and port_is_free(5900 + number):
             return number
@@ -543,11 +545,27 @@ def clear_stale_display(number: int) -> None:
             path.unlink()
 
 
-def ensure_xvnc(number: int) -> None:
+# View-only is enforced by the server: a VNC client cannot send keys, pointer
+# events or clipboard, or resize the desktop. CDP and xdotool (XTEST) still work.
+VIEW_ONLY_PARAMS = ["AcceptKeyEvents", "AcceptPointerEvents", "AcceptCutText", "AcceptSetDesktopSize"]
+
+
+def xvnc_view_only_args() -> list[str]:
+    return ([f"-{param}=0" for param in VIEW_ONLY_PARAMS]
+            + ["-AllowOverride=Desktop,SendCutText,SendPrimary,SetPrimary," + ",".join(VIEW_ONLY_PARAMS)])
+
+
+def ensure_xvnc(number: int, view_only: bool = False) -> None:
     state, pid = xvnc_state(number)
     if state == "owned":
-        set_keymap(number)
-        return
+        # An Xvnc left over from before (Chrome died, the mode changed) may not
+        # carry the view-only flags: reuse it only if they match. Chrome has not
+        # started yet, so restarting Xvnc here interrupts nothing.
+        if (all(arg in process_arguments(pid) for arg in xvnc_view_only_args())) == view_only:
+            set_keymap(number)
+            return
+        stop_xvnc(number)
+        state = "down"
     if state == "conflict":
         raise HBrowserError(f"display :{number} is held by PID {pid}, which is not its Xvnc; refusing to start")
     if state == "stale":
@@ -558,7 +576,9 @@ def ensure_xvnc(number: int) -> None:
     with log_path.open("ab") as log:
         subprocess.Popen(
             ["Xvnc", f":{number}", "-geometry", f"{SCREEN_WIDTH}x{SCREEN_HEIGHT}", "-depth", "24",
-             "-rfbport", str(5900 + number), "-localhost", "-nolisten", "tcp", "-SecurityTypes", "None"],
+             "-rfbport", str(5900 + number), "-localhost", "-nolisten", "tcp", "-SecurityTypes", "None",
+             # Xvnc only lets AcceptKeyEvents change at runtime if AllowOverride lists it.
+             *(xvnc_view_only_args() if view_only else [])],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     socket_path = x_tmp() / ".X11-unix" / f"X{number}"
     if not wait_for(lambda: xvnc_state(number)[0] == "owned" and socket_path.exists(), START_TIMEOUT):
@@ -650,7 +670,7 @@ def start_instance(record: dict) -> None:
     if number is None:
         env.update({"DISPLAY": ":0", "XAUTHORITY": str(Path.home() / ".Xauthority")})
     else:
-        ensure_xvnc(number)
+        ensure_xvnc(number, view_only=bool(record.get("vnc_view_only")))
         env["DISPLAY"] = f":{number}"
         env.pop("XAUTHORITY", None)
     log = log_path.open("ab")
@@ -718,23 +738,40 @@ def create_context(name: str) -> dict:
             return record
 
 
-def assign_display(name: str) -> dict:
+def assign_display(name: str, view_only: bool = False, off: bool = False, full: bool = False) -> dict:
     slug = normalize_name(name)
     if slug == "default":
         raise HBrowserError("context 'default' always uses the physical screen :0")
+    if slug.startswith("sbx-"):
+        raise HBrowserError("sandboxes always have their own display")
     with registry_lock(True):
         registry = load_registry()
         with context_lock(slug, True):
             record = context_record(slug, registry)
-            if record.get("display"):
-                return record
             state = context_state(record)
             if state == "conflict":
-                raise HBrowserError(f"context '{slug}' has a port conflict on {record['port']}; resolve it before assigning a display")
+                raise HBrowserError(f"context '{slug}' has a port conflict on {record['port']}; resolve it before changing its display")
             if state != "down":
-                raise HBrowserError(f"context '{slug}' is running on :0; stop it first: hbrowser -c {slug} stop")
-            number = allocate_display(registry)
-            record.update({"display": f":{number}", "vnc_port": 5900 + number})
+                raise HBrowserError(f"context '{slug}' is running; stop it first: hbrowser -c {slug} stop")
+            # Chrome is down but its Xvnc may still be up: it would be reused with
+            # the old mode, and with --off it would be orphaned for good.
+            if display_number(record) is not None:
+                stop_xvnc(display_number(record))
+            if off:
+                # Back to :0. The number stays reserved, so it returns to the same one.
+                if record.get("display"):
+                    record["retired_display"] = record.pop("display")
+                record.pop("vnc_port", None)
+            else:
+                number = display_number(record) or (int(record["retired_display"].lstrip(":")) if record.get("retired_display")
+                                                    else allocate_display(registry))
+                record.pop("retired_display", None)
+                record.update({"display": f":{number}", "vnc_port": 5900 + number})
+                # Dropping view-only is explicit (--full); otherwise it is kept.
+                if view_only:
+                    record["vnc_view_only"] = True
+                elif full:
+                    record.pop("vnc_view_only", None)
             registry["contexts"][slug] = record
             save_registry(registry)
             return record
@@ -853,7 +890,9 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             print(f'{target["id"]}  {target.get("title", "")[:40]:40}  {target["url"]}')
         return
     if action == "new":
-        result = http(port, "/json/new?" + urllib.parse.quote(args[0], safe=":/?#[]@!$&'()*+,;=%"), method="PUT")
+        # Chrome decodes the /json/new query once: without encoding everything,
+        # the URL was cut at the first `&` and lost its `#` fragment.
+        result = http(port, "/json/new?" + urllib.parse.quote(args[0], safe=""), method="PUT")
         print(result.get("id"), result.get("url"))
         return
     if action == "close":
@@ -974,10 +1013,15 @@ def context_command(args: list[str]) -> None:
         update_description(values.name, values.description)
         show_context(values.name)
     elif action == "set-display":
-        require_args(rest, 1, "hbrowser context set-display <name>")
-        record = assign_display(rest[0])
+        if not rest or len(rest) > 2 or rest[1:] not in ([], ["--view-only"], ["--full"], ["--off"]):
+            raise HBrowserError("usage: hbrowser context set-display <name> [--view-only | --full | --off]")
+        record = assign_display(rest[0], view_only=rest[1:] == ["--view-only"], off=rest[1:] == ["--off"], full=rest[1:] == ["--full"])
         slug = normalize_name(rest[0])
-        print(f"context {slug} on display {record['display']} (VNC 127.0.0.1:{record['vnc_port']}); start it with: hbrowser -c {slug} up")
+        if not record.get("display"):
+            print(f"context {slug} back on the physical screen :0; start it with: hbrowser -c {slug} up")
+        else:
+            mode = " view-only for VNC clients (hbrowser -c {0} vnc-control on to type)".format(slug) if record.get("vnc_view_only") else ""
+            print(f"context {slug} on display {record['display']} (VNC 127.0.0.1:{record['vnc_port']}){mode}; start it with: hbrowser -c {slug} up")
     elif action == "remove":
         require_args(rest, 1, "hbrowser context remove <name>")
         remove_context(rest[0])
@@ -1218,6 +1262,60 @@ def cancel_help(slug: str) -> None:
     help_path(slug).unlink(missing_ok=True)
 
 
+VNC_CONTROL_DEFAULT_MINUTES = 15
+
+
+def vnc_control_deadline_path(slug: str) -> Path:
+    return state_dir() / "vnc-control" / slug
+
+
+def vnc_control_deadline(slug: str) -> int | None:
+    try:
+        return int(vnc_control_deadline_path(slug).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def vnc_control(record: dict, slug: str, mode: str, minutes: int = VNC_CONTROL_DEFAULT_MINUTES) -> str:
+    """Open or close keyboard and pointer input over VNC on a view-only display,
+    at runtime.
+
+    `on` expires by itself: it leaves a deadline and a process that runs
+    `vnc-control expire` at that time, which closes input only if the deadline
+    has passed (a later `on` extends it, `off` removes it)."""
+    number = display_number(record)
+    if number is None or not record.get("vnc_view_only"):
+        raise HBrowserError(f"context '{slug}' has no view-only display")
+    if xvnc_state(number)[0] != "owned":
+        raise HBrowserError(f"display :{number} is not running; start it with: hbrowser -c {slug} up")
+    env = {**os.environ, "DISPLAY": f":{number}"}
+    env.pop("XAUTHORITY", None)
+    def get(param: str) -> str:
+        return subprocess.run(["vncconfig", "-display", f":{number}", "-get", param], env=env, capture_output=True, text=True).stdout.strip()
+    if mode == "expire":
+        deadline = vnc_control_deadline(slug)
+        if deadline is None or deadline > time.time():
+            return "on" if any(get(param) == "1" for param in VIEW_ONLY_PARAMS) else "off"
+        mode = "off"
+    if mode in ("on", "off"):
+        value = "1" if mode == "on" else "0"
+        for param in VIEW_ONLY_PARAMS:
+            subprocess.run(["vncconfig", "-display", f":{number}", "-set", f"{param}={value}"], env=env, capture_output=True, text=True)
+            # vncconfig exits 0 even when Xvnc rejects the change: verify by reading back.
+            if get(param) != value:
+                raise HBrowserError(f"could not set {param}={value} on :{number} (restart it: hbrowser -c {slug} stop && hbrowser -c {slug} up)")
+        path = vnc_control_deadline_path(slug)
+        if mode == "off":
+            path.unlink(missing_ok=True)
+        else:
+            ensure_private_dir(path.parent)
+            path.write_text(str(int(time.time()) + minutes * 60))
+            subprocess.Popen(["sh", "-c", f"sleep {minutes * 60 + 2}; exec python3 {shlex.quote(str(Path(__file__).resolve()))} --context {shlex.quote(slug)} vnc-control expire"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    # The worst case wins: if any parameter stayed open, control is open.
+    return "on" if any(get(param) == "1" for param in VIEW_ONLY_PARAMS) else "off"
+
+
 def xrun(record: dict, slug: str, command: str) -> int:
     number = display_number(record)
     if number is None:
@@ -1266,6 +1364,18 @@ def main(argv: list[str] | None = None) -> int:
                 require_args(args, 1, "help-wait <timeout-seconds>")
                 return wait_for_help(slug, int(args[0]))
             cancel_help(slug)
+            return 0
+        if action == "vnc-control":
+            valid = args in (["off"], ["status"], ["expire"], ["on"]) or (len(args) == 2 and args[0] == "on" and args[1].isdigit() and 0 < int(args[1]) <= 240)
+            if not valid:
+                raise HBrowserError("usage: hbrowser -c <name> vnc-control on [minutes, default 15, max 240] | off | status")
+            with resolved_context(slug, exclusive=False) as record:
+                pass
+            minutes = int(args[1]) if len(args) == 2 else VNC_CONTROL_DEFAULT_MINUTES
+            state = vnc_control(record, slug, args[0], minutes)
+            deadline = vnc_control_deadline(slug)
+            until = f" until {time.strftime('%H:%M UTC', time.gmtime(deadline))}" if state == "on" and deadline else ""
+            print(f"vnc control {state} on {record['display']}{until}")
             return 0
         if action == "xrun":
             require_args(args, 1, "hbrowser [-c name] xrun '<cmd>'")

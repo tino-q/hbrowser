@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
+import urllib.parse
 from unittest import mock
 
 MODULE_PATH = Path(__file__).parents[1] / "src" / "hbrowser" / "driver" / "hbrowser_driver.py"
@@ -331,6 +332,18 @@ class OutputCompatibilityTests(IsolatedTest):
             cdp.perform_action(self.record_value, "new", ["https://x.com/home"])
         self.assertEqual(output.getvalue(), "ABCDEF1234567890 https://x.com/home\n")
 
+    def test_open_sends_the_whole_url_to_chrome(self):
+        url = "https://www.example.com/rooms/1?check_in=2026-11-24&check_out=2026-11-27&q=a%26b#f"
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+                mock.patch.object(cdp, "http", return_value={"id": "T", "url": url}) as http, \
+                contextlib.redirect_stdout(io.StringIO()):
+            cdp.perform_action(self.record_value, "new", [url])
+        path = http.call_args.args[1]
+        query = path.removeprefix("/json/new?")
+        self.assertNotIn("&", query)
+        self.assertNotIn("#", query)
+        self.assertEqual(urllib.parse.unquote(query), url)
+
     def test_screenshot_paths_are_unique_and_private(self):
         first, second = cdp.new_screenshot_path(), cdp.new_screenshot_path()
         self.assertNotEqual(first, second)
@@ -486,7 +499,7 @@ class DisplayTests(IsolatedTest):
         self.assertEqual(cdp.allocate_display({"version": 1, "contexts": {"old": old}}), 12)
 
     def test_set_display_assigns_once_refuses_default_and_running_contexts(self):
-        cdp.save_registry({"version": 1, "contexts": {"alpha": self.record()}})
+        cdp.save_registry({"version": 1, "contexts": {"alpha": self.record(), "beta": self.record("beta", port=9228)}})
         with self.assertRaisesRegex(cdp.HBrowserError, "always uses the physical screen"):
             cdp.assign_display("default")
         with mock.patch.object(cdp, "context_state", return_value="up"):
@@ -495,10 +508,104 @@ class DisplayTests(IsolatedTest):
         self.assertNotIn("display", cdp.load_registry()["contexts"]["alpha"])
         with mock.patch.object(cdp, "context_state", return_value="down"):
             first = cdp.assign_display("alpha")
-        with mock.patch.object(cdp, "context_state", return_value="up"):
-            second = cdp.assign_display("alpha")
+            again = cdp.assign_display("alpha")
         self.assertEqual((first["display"], first["vnc_port"]), (":10", 5910))
-        self.assertEqual(second["display"], ":10")
+        self.assertEqual(again["display"], ":10")
+
+    def test_off_returns_to_the_physical_screen_and_keeps_number_and_mode(self):
+        cdp.save_registry({"version": 1, "contexts": {"beta": self.record("beta", port=9228), "alpha": self.record()}})
+        with mock.patch.object(cdp, "context_state", return_value="down"):
+            on = cdp.assign_display("beta", view_only=True)
+            off = cdp.assign_display("beta", off=True)
+            other = cdp.assign_display("alpha")
+            back = cdp.assign_display("beta")
+        self.assertTrue(on["vnc_view_only"])
+        self.assertIsNone(cdp.display_number(off))
+        self.assertEqual(other["display"], ":11")
+        self.assertEqual(back["display"], ":10")
+        self.assertTrue(back["vnc_view_only"], "volver a su display no le saca el solo-mirar")
+
+    def test_view_only_is_removed_only_explicitly(self):
+        cdp.save_registry({"version": 1, "contexts": {"beta": self.record("beta", port=9228)}})
+        with mock.patch.object(cdp, "context_state", return_value="down"):
+            cdp.assign_display("beta", view_only=True)
+            self.assertTrue(cdp.assign_display("beta")["vnc_view_only"])
+            self.assertNotIn("vnc_view_only", cdp.assign_display("beta", full=True))
+
+    def test_changing_the_display_takes_down_a_leftover_xvnc(self):
+        cdp.save_registry({"version": 1, "contexts": {"beta": dict(self.record("beta", port=9228), display=":10", vnc_port=5910)}})
+        with mock.patch.object(cdp, "context_state", return_value="down"), mock.patch.object(cdp, "stop_xvnc") as stop:
+            cdp.assign_display("beta", off=True)
+        stop.assert_called_once_with(10)
+
+    def test_a_leftover_xvnc_without_view_only_flags_is_restarted(self):
+        self.fake_pid(90, ["Xvnc", ":10"])
+        (self.xtmp / ".X10-lock").write_text("90\n")
+        (self.xtmp / ".X11-unix" / "X10").write_text("")
+        def comes_back(*args, **kwargs):
+            (self.xtmp / ".X10-lock").write_text("90\n")
+            (self.xtmp / ".X11-unix" / "X10").write_text("")
+        with mock.patch.object(cdp, "stop_xvnc", side_effect=lambda n: cdp.clear_stale_display(n)) as stop, \
+             mock.patch.object(cdp.subprocess, "Popen", side_effect=comes_back) as popen, \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            cdp.ensure_xvnc(10, view_only=True)
+        stop.assert_called_once_with(10)
+        self.assertIn("-AcceptKeyEvents=0", popen.call_args.args[0])
+        self.fake_pid(91, ["Xvnc", ":11", *cdp.xvnc_view_only_args()])
+        (self.xtmp / ".X11-lock").write_text("91\n")
+        with mock.patch.object(cdp, "stop_xvnc") as stop, mock.patch.object(cdp.subprocess, "Popen") as popen, \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            cdp.ensure_xvnc(11, view_only=True)
+        stop.assert_not_called()
+        popen.assert_not_called()
+
+    def test_vnc_control_expires_on_its_own(self):
+        record = dict(self.record(), display=":10", vnc_view_only=True)
+        values = {p: "0" for p in cdp.VIEW_ONLY_PARAMS}
+        def fake_run(argv, **kwargs):
+            if "-set" in argv:
+                param, value = argv[-1].split("=")
+                values[param] = value
+            return mock.Mock(returncode=0, stdout=values.get(argv[-1], "") + "\n", stderr="")
+        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
+             mock.patch.object(cdp.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(cdp.subprocess, "Popen") as timer:
+            self.assertEqual(cdp.vnc_control(record, "alpha", "on", 15), "on")
+            self.assertIn("vnc-control expire", timer.call_args.args[0][-1])
+            self.assertEqual(cdp.vnc_control(record, "alpha", "expire"), "on", "must stay open before the deadline")
+            cdp.vnc_control_deadline_path("alpha").write_text(str(int(cdp.time.time()) - 1))
+            self.assertEqual(cdp.vnc_control(record, "alpha", "expire"), "off")
+            self.assertIsNone(cdp.vnc_control_deadline("alpha"))
+            values["AcceptPointerEvents"] = "1"
+            self.assertEqual(cdp.vnc_control(record, "alpha", "status"), "on", "open if any parameter stayed open")
+
+    def test_view_only_xvnc_refuses_input_from_vnc_clients(self):
+        self.fake_pid(90, ["Xvnc", ":10"])
+        def comes_up(args, **kwargs):
+            (self.xtmp / ".X10-lock").write_text("90\n")
+            (self.xtmp / ".X11-unix" / "X10").write_text("")
+        with mock.patch.object(cdp.subprocess, "Popen", side_effect=comes_up) as popen, \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            cdp.ensure_xvnc(10, view_only=True)
+        argv = popen.call_args.args[0]
+        for param in ("-AcceptKeyEvents=0", "-AcceptPointerEvents=0", "-AcceptCutText=0"):
+            self.assertIn(param, argv)
+        self.assertIn("AcceptKeyEvents", next(a for a in argv if a.startswith("-AllowOverride=")))
+
+    def test_vnc_control_only_on_view_only_displays(self):
+        with self.assertRaisesRegex(cdp.HBrowserError, "no view-only display"):
+            cdp.vnc_control(dict(self.record(), display=":10"), "alpha", "on")
+        record = dict(self.record(), display=":10", vnc_view_only=True)
+        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="1\n", stderr="")) as run:
+            self.assertEqual(cdp.vnc_control(record, "alpha", "on"), "on")
+        sets = [c.args[0] for c in run.call_args_list if "-set" in c.args[0]]
+        self.assertIn(["vncconfig", "-display", ":10", "-set", "AcceptKeyEvents=1"], sets)
+        # vncconfig exits 0 even when Xvnc rejects the change: what counts is the value read back.
+        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="0\n", stderr="")):
+            with self.assertRaisesRegex(cdp.HBrowserError, "could not set"):
+                cdp.vnc_control(record, "alpha", "on")
 
     def launch(self, record):
         with mock.patch.object(cdp, "inspect_process", return_value=("down", None, [])), \
@@ -511,7 +618,9 @@ class DisplayTests(IsolatedTest):
 
     def test_chrome_starts_on_its_xvnc_with_gpu_flags_or_on_the_physical_screen(self):
         xvnc, call = self.launch(dict(self.record(), display=":10", vnc_port=5910))
-        xvnc.assert_called_once_with(10)
+        xvnc.assert_called_once_with(10, view_only=False)
+        self.assertEqual(self.launch(dict(self.record(), display=":10", vnc_port=5910, vnc_view_only=True))[0].call_args,
+                         mock.call(10, view_only=True))
         self.assertEqual(call.kwargs["env"]["DISPLAY"], ":10")
         self.assertNotIn("XAUTHORITY", call.kwargs["env"])
         self.assertIn("--use-angle=vulkan", call.args[0])
