@@ -31,7 +31,7 @@ from websocket import create_connection
 
 DEFAULT_PORT = 9222
 FIRST_NAMED_PORT = 9223
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 DEFAULT_DESCRIPTION = "Default profile on the physical screen."
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
@@ -44,6 +44,11 @@ FIRST_DISPLAY, LAST_DISPLAY = 10, 49
 SANDBOX_RE = re.compile(r"^sbx-[a-z0-9]{8}$")
 FIRST_SANDBOX_DISPLAY, LAST_SANDBOX_DISPLAY = 50, 89
 MAX_CHROME = int(os.environ.get("HBROWSER_MAX_CHROME", "6"))
+# An empty profile shows the "Chrome is out of date" banner and the Translate
+# prompt, and both cover the screen for whoever is watching. A flag suppresses
+# the first one; the second one needs a profile preference.
+SANDBOX_CHROME_FLAGS = ["--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT"]
+SANDBOX_PREFERENCES = {"translate": {"enabled": False}}
 SCREEN_WIDTH, SCREEN_HEIGHT = 1920, 1200
 XVNC_KEYMAP = "us"
 # Xvnc has no GLX; ANGLE over Vulkan gives Chrome a GPU-backed renderer so WebGL
@@ -483,7 +488,13 @@ def clear_stale_profile_locks(data_dir: str) -> None:
 
 
 def pid_alive(pid: int) -> bool:
-    return (proc_root() / str(pid)).exists()
+    # A zombie is already dead and only waits for its parent to reap it. With a
+    # long-lived parent, `stop` would otherwise wait forever.
+    try:
+        state = (proc_root() / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != "Z"
 
 
 def wait_for(predicate, timeout: float) -> bool:
@@ -655,6 +666,7 @@ def start_instance(record: dict) -> None:
         "--disable-backgrounding-occluded-windows",
         "--disable-features=IntensiveWakeUpThrottling",
         *(XVNC_CHROME_FLAGS if number is not None else []),
+        *(SANDBOX_CHROME_FLAGS if record.get("sandbox") else []),
         "about:blank",
     ]
     try:
@@ -673,8 +685,7 @@ def resolved_context(slug: str, exclusive: bool = False):
     with registry_lock(False):
         registry = load_registry()
         record = context_record(slug, registry)
-        if record.get("sandbox"):
-            mark_sandbox_used(slug)
+        mark_used(slug)
         with context_lock(slug, exclusive):
             yield record
 
@@ -981,14 +992,15 @@ def sandbox_id(value: str) -> str:
     return value
 
 
-def used_marker(sandbox: str) -> Path:
-    return state_dir() / "sandbox-used" / sandbox
+def used_marker(slug: str) -> Path:
+    return state_dir() / "used" / slug
 
 
-def mark_sandbox_used(sandbox: str) -> None:
-    # One file per sandbox (its mtime), not the registry: writing the registry
-    # exclusivo global en cada comando.
-    path = used_marker(sandbox)
+def mark_used(slug: str) -> None:
+    # One file per context (its mtime), not the registry: writing the registry
+    # would take the global exclusive lock on every command. `sandbox list`
+    # reads it to show when a sandbox was last used.
+    path = used_marker(slug)
     ensure_private_dir(path.parent)
     path.touch()
 
@@ -1034,10 +1046,11 @@ def start_sandbox(owner: str, purpose: str) -> str:
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "display": f":{number}", "vnc_port": 5900 + number,
         }
-        ensure_private_dir(Path(record["data_dir"]))
+        ensure_private_dir(Path(record["data_dir"]) / "Default")
+        (Path(record["data_dir"]) / "Default" / "Preferences").write_text(json.dumps(SANDBOX_PREFERENCES))
         registry["contexts"][slug] = record
         save_registry(registry)
-    mark_sandbox_used(slug)
+    mark_used(slug)
     try:
         with context_lock(slug, True):
             # A `stop` may have slipped in between the reservation and this lock:
@@ -1050,10 +1063,10 @@ def start_sandbox(owner: str, purpose: str) -> str:
             start_instance(record)
     except BaseException:
         try:
-            stop_sandbox(slug, force=True)
+            stop_sandbox(slug)
         except HBrowserError as exc:
             if "was stopped and deleted" not in str(exc):
-                print(f"hbrowser: rollback of {slug} failed, clean it with `hbrowser sandbox stop {slug} --force`: {exc}", file=sys.stderr)
+                print(f"hbrowser: rollback of {slug} failed, clean it with `hbrowser sandbox stop {slug}`: {exc}", file=sys.stderr)
         raise
     return slug
 
@@ -1070,14 +1083,16 @@ def purge_sandbox_profile(record: dict) -> None:
     shutil.rmtree(target)
 
 
-def stop_sandbox(name: str, force: bool = False) -> None:
+def stop_sandbox(name: str) -> None:
     slug = sandbox_id(name)
     with registry_lock(False):
         record = context_record(slug, load_registry())
     if not record.get("sandbox"):
         raise HBrowserError(f"'{slug}' is not a sandbox")
     with context_lock(slug, True):
-        stop_context(record, force=force)
+        # Always escalates (SIGTERM, SIGKILL; identity validated): the profile is
+        # deleted anyway, and a slow Chrome must not leave the sandbox half stopped.
+        stop_context(record, force=True)
         purge_sandbox_profile(record)
     with registry_lock(True):
         registry = load_registry()
@@ -1086,8 +1101,9 @@ def stop_sandbox(name: str, force: bool = False) -> None:
         registry["contexts"][slug] = {**tombstone, "active": False, "sandbox": True, "description": record["purpose"],
                                       "stopped_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         save_registry(registry)
-    with contextlib.suppress(FileNotFoundError):
-        used_marker(slug).unlink()
+    used_marker(slug).unlink(missing_ok=True)
+    help_path(slug).unlink(missing_ok=True)
+    (state_dir() / "locks" / f"{slug}.lock").unlink(missing_ok=True)
 
 
 def list_sandboxes() -> None:
@@ -1117,12 +1133,89 @@ def sandbox_command(args: list[str]) -> None:
             raise HBrowserError("usage: hbrowser sandbox list")
         list_sandboxes()
     elif action == "stop":
-        if len(rest) not in (1, 2) or rest[1:] not in ([], ["--force"]):
-            raise HBrowserError("usage: hbrowser sandbox stop <sbx-id> [--force]")
-        stop_sandbox(rest[0], force=rest[1:] == ["--force"])
+        if len(rest) != 1:
+            raise HBrowserError("usage: hbrowser sandbox stop <sbx-id>")
+        stop_sandbox(rest[0])
         print(f"sandbox {rest[0]} stopped and deleted")
     else:
         raise HBrowserError(f"unknown sandbox command: {action}")
+
+
+HELP_POLL_SECONDS = 2
+
+
+def help_path(slug: str) -> Path:
+    return state_dir() / "help" / f"{slug}.json"
+
+
+def pending_help(slug: str) -> dict | None:
+    try:
+        return json.loads(help_path(slug).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def request_help(slug: str, record: dict, reason: str, timeout: int) -> dict:
+    request = {
+        "reason": validate_text("reason", reason), "owner": record.get("owner", ""),
+        "since": int(time.time()), "deadline": int(time.time()) + timeout, "done": False,
+    }
+    ensure_private_dir(help_path(slug).parent)
+    write_help(slug, request)
+    return request
+
+
+def live_help(slug: str) -> dict:
+    """The current request. An expired one is the leftover of a `help-me` that
+    died before waiting: it is deleted, so an old "done" never releases a new wait."""
+    request = pending_help(slug)
+    if request is None:
+        raise HBrowserError(f"no pending help request for '{slug}'; ask with: hbrowser -c {slug} help-me '<reason>'")
+    if request.get("deadline", 0) < time.time():
+        help_path(slug).unlink(missing_ok=True)
+        raise HBrowserError(f"the help request for '{slug}' had expired and was withdrawn; ask again with help-me")
+    return request
+
+
+def wait_for_help(slug: str, timeout: int) -> int:
+    """0 if a person marked it as done, 3 if it expired. Never notifies again:
+    that is the caller's job."""
+    request = live_help(slug)
+    request["deadline"] = int(time.time()) + timeout
+    write_help(slug, request)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        request = pending_help(slug)
+        if request is None:
+            raise HBrowserError(f"the help request for '{slug}' was cancelled")
+        if request.get("done"):
+            help_path(slug).unlink(missing_ok=True)
+            print("a human marked it as done")
+            return 0
+        time.sleep(HELP_POLL_SECONDS)
+    help_path(slug).unlink(missing_ok=True)
+    print(f"hbrowser: nobody answered within {timeout} s; the request was withdrawn", file=sys.stderr)
+    return 3
+
+
+def mark_help_done(slug: str) -> None:
+    request = live_help(slug)
+    request["done"] = True
+    write_help(slug, request)
+
+
+def write_help(slug: str, request: dict) -> None:
+    # Atomic: the waiter never reads half a JSON. If the request was withdrawn
+    # right before the replace, it comes back already expired and live_help drops it.
+    path = help_path(slug)
+    fd, temporary = tempfile.mkstemp(prefix=f".{slug}.", dir=path.parent)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(request, ensure_ascii=False))
+    os.replace(temporary, path)
+
+
+def cancel_help(slug: str) -> None:
+    help_path(slug).unlink(missing_ok=True)
 
 
 def xrun(record: dict, slug: str, command: str) -> int:
@@ -1160,6 +1253,19 @@ def main(argv: list[str] | None = None) -> int:
             if action != "up" and args:
                 raise HBrowserError(f"usage: hbrowser [-c name] {action}")
             lifecycle(slug, action, force=args == ["--force"])
+            return 0
+        if action in ("help-request", "help-wait", "help-cancel"):
+            with resolved_context(slug, exclusive=False) as record:
+                pass
+            if action == "help-request":
+                require_args(args, 2, "help-request <reason|-> <timeout-seconds>")
+                request = request_help(slug, record, arg_or_stdin(args[0]), int(args[1]))
+                print(json.dumps({**request, "context": slug}, ensure_ascii=False))
+                return 0
+            if action == "help-wait":
+                require_args(args, 1, "help-wait <timeout-seconds>")
+                return wait_for_help(slug, int(args[0]))
+            cancel_help(slug)
             return 0
         if action == "xrun":
             require_args(args, 1, "hbrowser [-c name] xrun '<cmd>'")

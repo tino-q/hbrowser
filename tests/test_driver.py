@@ -196,6 +196,7 @@ class ProcessTests(IsolatedTest):
         os.symlink(f"socket:[{inode}]", root / str(pid) / "fd/4")
         args = args or ["chrome", f"--remote-debugging-port={port}", f"--user-data-dir={cdp.profile_root() / 'alpha'}"]
         (root / str(pid) / "cmdline").write_bytes(b"\0".join(part.encode() for part in args) + b"\0")
+        (root / str(pid) / "stat").write_text(f"{pid} (proc) S 1 0 0")
         os.environ["HBROWSER_PROC_ROOT"] = str(root)
         self.addCleanup(os.environ.pop, "HBROWSER_PROC_ROOT", None)
         return root
@@ -474,6 +475,7 @@ class DisplayTests(IsolatedTest):
         root = Path(self.temp.name) / "proc"
         (root / str(pid)).mkdir(parents=True)
         (root / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
+        (root / str(pid) / "stat").write_text(f"{pid} (proc) S 1 0 0")
         os.environ["HBROWSER_PROC_ROOT"] = str(root)
         self.addCleanup(os.environ.pop, "HBROWSER_PROC_ROOT", None)
 
@@ -514,10 +516,14 @@ class DisplayTests(IsolatedTest):
         self.assertNotIn("XAUTHORITY", call.kwargs["env"])
         self.assertIn("--use-angle=vulkan", call.args[0])
 
+        sandbox = self.launch(dict(self.record(), display=":50", vnc_port=5950, sandbox=True))[1].args[0]
+        self.assertIn(cdp.SANDBOX_CHROME_FLAGS[0], sandbox)
+
         xvnc, call = self.launch(self.record())
         xvnc.assert_not_called()
         self.assertEqual(call.kwargs["env"]["DISPLAY"], ":0")
         self.assertNotIn("--use-angle=vulkan", call.args[0])
+        self.assertIn("--disable-features=IntensiveWakeUpThrottling", call.args[0])
 
     def test_xvnc_state_tells_ours_from_stale_and_foreign(self):
         lock = self.xtmp / ".X10-lock"
@@ -561,6 +567,12 @@ class DisplayTests(IsolatedTest):
         popen.assert_not_called()
         kill.assert_not_called()
         self.assertTrue((self.xtmp / ".X11-unix" / "X10").exists())
+
+    def test_a_zombie_counts_as_dead(self):
+        self.fake_pid(77, ["Xvnc", ":10"])
+        self.assertTrue(cdp.pid_alive(77))
+        (Path(os.environ["HBROWSER_PROC_ROOT"]) / "77" / "stat").write_text("77 (Xvnc) Z 1 0 0")
+        self.assertFalse(cdp.pid_alive(77))
 
     def test_wrong_keyboard_layout_is_an_error_not_silent(self):
         with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
@@ -638,6 +650,8 @@ class SandboxTests(IsolatedTest):
         self.assertTrue(Path(record["data_dir"]).is_relative_to(cdp.sandbox_root()))
         start.assert_called_once()
         self.assertTrue(cdp.used_marker(slug).exists())
+        prefs = json.loads((Path(record["data_dir"]) / "Default" / "Preferences").read_text())
+        self.assertFalse(prefs["translate"]["enabled"])
 
     def test_soft_cap_refuses_without_closing_anything(self):
         registry = {"version": 1, "contexts": {f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True)
@@ -680,7 +694,7 @@ class SandboxTests(IsolatedTest):
             with self.assertRaisesRegex(cdp.HBrowserError, "healthy"):
                 cdp.start_sandbox("claude", "x")
         self.assertIn("rollback", err.getvalue())
-        self.assertIn("--force", err.getvalue())
+        self.assertIn("hbrowser sandbox stop sbx-", err.getvalue())
 
     def test_cap_counts_sandboxes_still_starting_and_only_live_contexts(self):
         contexts = {"alpha": self.record("alpha"), "old": self.record("old", active=False, port=9224)}
@@ -760,6 +774,47 @@ class SandboxTests(IsolatedTest):
         with cdp.resolved_context(slug):
             pass
         self.assertGreater(cdp.used_marker(slug).stat().st_mtime, 0)
+
+
+class HelpTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, cdp, "HELP_POLL_SECONDS", cdp.HELP_POLL_SECONDS)
+        cdp.HELP_POLL_SECONDS = 0.01
+
+    def test_a_human_marking_done_releases_the_waiter_and_clears_the_request(self):
+        cdp.request_help("alpha", self.record(), "enter the 2FA code", 60)
+        with mock.patch.object(cdp.time, "sleep", side_effect=lambda s: cdp.mark_help_done("alpha")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cdp.wait_for_help("alpha", 60), 0)
+        self.assertIsNone(cdp.pending_help("alpha"))
+
+    def test_timeout_exits_nonzero_and_withdraws_the_request(self):
+        cdp.request_help("alpha", self.record(), "enter the 2FA code", 1)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cdp.wait_for_help("alpha", 0.05), 3)
+        self.assertIn("withdrawn", err.getvalue())
+        self.assertIsNone(cdp.pending_help("alpha"))
+
+    def test_a_stale_done_from_a_dead_help_me_never_releases_a_new_wait(self):
+        cdp.request_help("alpha", self.record(), "enter the 2FA code", 60)
+        cdp.mark_help_done("alpha")
+        request = cdp.pending_help("alpha")
+        request["deadline"] = int(cdp.time.time()) - 1
+        cdp.write_help("alpha", request)
+        with self.assertRaisesRegex(cdp.HBrowserError, "expired"):
+            cdp.wait_for_help("alpha", 60)
+        self.assertIsNone(cdp.pending_help("alpha"))
+
+    def test_waiting_or_marking_without_a_request_is_an_error(self):
+        with self.assertRaisesRegex(cdp.HBrowserError, "no pending help"):
+            cdp.wait_for_help("alpha", 1)
+        with self.assertRaisesRegex(cdp.HBrowserError, "no pending help"):
+            cdp.mark_help_done("alpha")
+        cdp.request_help("alpha", self.record(), "enter the 2FA code", 60)
+        with mock.patch.object(cdp.time, "sleep", side_effect=lambda s: cdp.cancel_help("alpha")):
+            with self.assertRaisesRegex(cdp.HBrowserError, "cancelled"):
+                cdp.wait_for_help("alpha", 60)
 
 
 def page(target_id, url):
