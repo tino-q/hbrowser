@@ -14,7 +14,9 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -29,7 +31,7 @@ from websocket import create_connection
 
 DEFAULT_PORT = 9222
 FIRST_NAMED_PORT = 9223
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 DEFAULT_DESCRIPTION = "Default profile on the physical screen."
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
@@ -37,6 +39,11 @@ STOP_TIMEOUT = float(os.environ.get("HBROWSER_STOP_TIMEOUT", "12"))
 START_TIMEOUT = float(os.environ.get("HBROWSER_START_TIMEOUT", "15"))
 # Named contexts can get their own virtual display (Xvnc); `default` stays on :0.
 FIRST_DISPLAY, LAST_DISPLAY = 10, 49
+# Sandboxes are throwaway Chromes, each on its own Xvnc. Displays are recycled,
+# CDP ports never are: a late command cannot land on a different identity.
+SANDBOX_RE = re.compile(r"^sbx-[a-z0-9]{8}$")
+FIRST_SANDBOX_DISPLAY, LAST_SANDBOX_DISPLAY = 50, 89
+MAX_CHROME = int(os.environ.get("HBROWSER_MAX_CHROME", "6"))
 SCREEN_WIDTH, SCREEN_HEIGHT = 1920, 1200
 XVNC_KEYMAP = "us"
 # Xvnc has no GLX; ANGLE over Vulkan gives Chrome a GPU-backed renderer so WebGL
@@ -60,6 +67,10 @@ def state_dir() -> Path:
 
 def profile_root() -> Path:
     return Path(os.environ.get("HBROWSER_PROFILE_ROOT", "~/.local/share/hbrowser/profiles")).expanduser()
+
+
+def sandbox_root() -> Path:
+    return Path(os.environ.get("HBROWSER_SANDBOX_ROOT", "~/.local/share/hbrowser/sandboxes")).expanduser()
 
 
 def default_data_dir() -> Path:
@@ -172,6 +183,8 @@ def context_record(slug: str, registry: dict, require_active: bool = True) -> di
     if record is None:
         raise HBrowserError(f"context '{slug}' does not exist; create it with: hbrowser context create {slug}")
     if require_active and not record.get("active", False):
+        if record.get("sandbox"):
+            raise HBrowserError(f"sandbox '{slug}' was stopped and deleted; start a new one: hbrowser sandbox start")
         raise HBrowserError(f"context '{slug}' is inactive; reactivate it with: hbrowser context create {slug}")
     return dict(record)
 
@@ -221,12 +234,12 @@ def display_in_use(number: int) -> bool:
     return (x_tmp() / f".X{number}-lock").exists() or (x_tmp() / ".X11-unix" / f"X{number}").exists()
 
 
-def allocate_display(registry: dict) -> int:
+def allocate_display(registry: dict, first: int = FIRST_DISPLAY, last: int = LAST_DISPLAY) -> int:
     reserved = {display_number(item) for item in registry["contexts"].values()}
-    for number in range(FIRST_DISPLAY, LAST_DISPLAY + 1):
+    for number in range(first, last + 1):
         if number not in reserved and not display_in_use(number) and port_is_free(5900 + number):
             return number
-    raise HBrowserError(f"no free X displays remain (:{FIRST_DISPLAY}-:{LAST_DISPLAY})")
+    raise HBrowserError(f"no free X displays remain (:{first}-:{last})")
 
 
 def proc_root() -> Path:
@@ -560,8 +573,8 @@ def stop_xvnc(number: int) -> None:
     clear_stale_display(number)
 
 
-def stop_context(record: dict) -> None:
-    stop_instance(record)
+def stop_context(record: dict, force: bool = False) -> None:
+    stop_instance(record, force=force)
     number = display_number(record)
     if number is not None:
         stop_xvnc(number)
@@ -660,6 +673,8 @@ def resolved_context(slug: str, exclusive: bool = False):
     with registry_lock(False):
         registry = load_registry()
         record = context_record(slug, registry)
+        if record.get("sandbox"):
+            mark_sandbox_used(slug)
         with context_lock(slug, exclusive):
             yield record
 
@@ -668,6 +683,8 @@ def create_context(name: str) -> dict:
     slug = normalize_name(name)
     if slug == "default":
         raise HBrowserError("context 'default' is reserved and cannot be created")
+    if slug.startswith("sbx-"):
+        raise HBrowserError("names starting with 'sbx-' are reserved for sandboxes: hbrowser sandbox start")
     with registry_lock(True):
         registry = load_registry()
         with context_lock(slug, True):
@@ -725,7 +742,8 @@ def list_contexts(include_all: bool = False) -> None:
     with registry_lock(False):
         registry = load_registry()
         records = {"default": context_record("default", registry)}
-        records.update({slug: dict(record) for slug, record in registry["contexts"].items() if slug != "default" and (include_all or record.get("active"))})
+        records.update({slug: dict(record) for slug, record in registry["contexts"].items()
+                        if slug != "default" and not record.get("sandbox") and (include_all or record.get("active"))})
         up_count = 0
         for slug, record in sorted(records.items(), key=lambda pair: (pair[0] != "default", pair[0])):
             with context_lock(slug, False):
@@ -774,6 +792,8 @@ def remove_context(name: str) -> None:
     slug = normalize_name(name)
     if slug == "default":
         raise HBrowserError("context 'default' cannot be removed")
+    if slug.startswith("sbx-"):
+        raise HBrowserError(f"sandboxes are removed with: hbrowser sandbox stop {slug}")
     with registry_lock(True):
         registry = load_registry()
         with context_lock(slug, True):
@@ -955,6 +975,156 @@ def context_command(args: list[str]) -> None:
         raise HBrowserError(f"unknown context command: {action}")
 
 
+def sandbox_id(value: str) -> str:
+    if not SANDBOX_RE.fullmatch(value or ""):
+        raise HBrowserError(f"not a sandbox id (sbx- + 8 lowercase letters/digits): {value!r}")
+    return value
+
+
+def used_marker(sandbox: str) -> Path:
+    return state_dir() / "sandbox-used" / sandbox
+
+
+def mark_sandbox_used(sandbox: str) -> None:
+    # One file per sandbox (its mtime), not the registry: writing the registry
+    # exclusivo global en cada comando.
+    path = used_marker(sandbox)
+    ensure_private_dir(path.parent)
+    path.touch()
+
+
+def running_contexts() -> int:
+    """Contexts (not sandboxes) with Chrome up. Each one is asked over CDP, so this
+    runs before taking the exclusive lock: a hung Chrome blocks nobody."""
+    with registry_lock(False):
+        registry = load_registry()
+    records = {**registry["contexts"], "default": context_record("default", registry)}
+    return sum(context_state(record) == "up" for record in records.values()
+               if record.get("active") and not record.get("sandbox"))
+
+
+def active_sandboxes(registry: dict) -> int:
+    """An active sandbox counts even while it is still starting, so two
+    concurrent `start` calls cannot both pass the cap."""
+    return sum(bool(record.get("sandbox") and record.get("active")) for record in registry["contexts"].values())
+
+
+def new_sandbox_id(registry: dict) -> str:
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    while True:
+        candidate = "sbx-" + "".join(secrets.choice(alphabet) for _ in range(8))
+        if candidate not in registry["contexts"]:
+            return candidate
+
+
+def start_sandbox(owner: str, purpose: str) -> str:
+    owner, purpose = validate_text("owner", owner), validate_text("purpose", purpose)
+    contexts = running_contexts()
+    with registry_lock(True):
+        registry = load_registry()
+        running = contexts + active_sandboxes(registry)
+        if running >= MAX_CHROME:
+            raise HBrowserError(f"{running} Chrome instances already running (soft cap {MAX_CHROME}); "
+                            "stop a sandbox first: hbrowser sandbox list")
+        slug = new_sandbox_id(registry)
+        number = allocate_display(registry, FIRST_SANDBOX_DISPLAY, LAST_SANDBOX_DISPLAY)
+        record = {
+            "display_name": slug, "port": allocate_port(registry), "data_dir": str(sandbox_root() / slug),
+            "active": True, "description": purpose, "sandbox": True, "owner": owner, "purpose": purpose,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "display": f":{number}", "vnc_port": 5900 + number,
+        }
+        ensure_private_dir(Path(record["data_dir"]))
+        registry["contexts"][slug] = record
+        save_registry(registry)
+    mark_sandbox_used(slug)
+    try:
+        with context_lock(slug, True):
+            # A `stop` may have slipped in between the reservation and this lock:
+            # starting anyway would leave a live Chrome that the registry calls
+            # inactive, and nothing could reach it.
+            with registry_lock(False):
+                still_active = load_registry()["contexts"][slug].get("active")
+            if not still_active:
+                raise HBrowserError(f"sandbox {slug} was stopped while starting")
+            start_instance(record)
+    except BaseException:
+        try:
+            stop_sandbox(slug, force=True)
+        except HBrowserError as exc:
+            if "was stopped and deleted" not in str(exc):
+                print(f"hbrowser: rollback of {slug} failed, clean it with `hbrowser sandbox stop {slug} --force`: {exc}", file=sys.stderr)
+        raise
+    return slug
+
+
+def purge_sandbox_profile(record: dict) -> None:
+    root = sandbox_root().resolve()
+    target = Path(record["data_dir"]).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise HBrowserError(f"refusing to delete {target}: not inside {root}")
+    if not target.exists():
+        return
+    if profile_locked(str(target)):
+        raise HBrowserError(f"refusing to delete {target}: profile is still locked")
+    shutil.rmtree(target)
+
+
+def stop_sandbox(name: str, force: bool = False) -> None:
+    slug = sandbox_id(name)
+    with registry_lock(False):
+        record = context_record(slug, load_registry())
+    if not record.get("sandbox"):
+        raise HBrowserError(f"'{slug}' is not a sandbox")
+    with context_lock(slug, True):
+        stop_context(record, force=force)
+        purge_sandbox_profile(record)
+    with registry_lock(True):
+        registry = load_registry()
+        tombstone = {key: registry["contexts"][slug][key] for key in ("display_name", "port", "data_dir", "owner", "purpose", "created_at")}
+        # The port stays reserved forever; the display goes back to the pool.
+        registry["contexts"][slug] = {**tombstone, "active": False, "sandbox": True, "description": record["purpose"],
+                                      "stopped_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        save_registry(registry)
+    with contextlib.suppress(FileNotFoundError):
+        used_marker(slug).unlink()
+
+
+def list_sandboxes() -> None:
+    with registry_lock(False):
+        registry = load_registry()
+    sandboxes = {slug: record for slug, record in registry["contexts"].items() if record.get("sandbox") and record.get("active")}
+    for slug, record in sorted(sandboxes.items(), key=lambda pair: pair[1]["created_at"]):
+        try:
+            used = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(used_marker(slug).stat().st_mtime))
+        except FileNotFoundError:
+            used = "-"
+        print(f"{slug}	{context_state(record)}	{record['display']}	owner={record['owner']}	"
+              f"created={record['created_at']}	used={used}	purpose={record['purpose']}")
+
+
+def sandbox_command(args: list[str]) -> None:
+    require_args(args, 1, "hbrowser sandbox <start|list|stop> ...")
+    action, rest = args[0], args[1:]
+    if action == "start":
+        sub = argparse.ArgumentParser(prog="hbrowser sandbox start")
+        sub.add_argument("--owner", required=True)
+        sub.add_argument("--purpose", required=True)
+        values = sub.parse_args(rest)
+        print(start_sandbox(values.owner, values.purpose))
+    elif action == "list":
+        if rest:
+            raise HBrowserError("usage: hbrowser sandbox list")
+        list_sandboxes()
+    elif action == "stop":
+        if len(rest) not in (1, 2) or rest[1:] not in ([], ["--force"]):
+            raise HBrowserError("usage: hbrowser sandbox stop <sbx-id> [--force]")
+        stop_sandbox(rest[0], force=rest[1:] == ["--force"])
+        print(f"sandbox {rest[0]} stopped and deleted")
+    else:
+        raise HBrowserError(f"unknown sandbox command: {action}")
+
+
 def xrun(record: dict, slug: str, command: str) -> int:
     number = display_number(record)
     if number is None:
@@ -976,6 +1146,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if action == "context":
             context_command(args)
+            return 0
+        if action == "sandbox":
+            if cli_context is not None:
+                raise HBrowserError("sandbox does not take a context selector")
+            sandbox_command(args)
             return 0
         slug, _ = select_context(cli_context)
         reject_named_port_override(slug)

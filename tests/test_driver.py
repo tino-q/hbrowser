@@ -577,7 +577,7 @@ class DisplayTests(IsolatedTest):
 
     def test_stop_takes_down_xvnc_only_after_chrome_and_only_for_own_displays(self):
         order = []
-        with mock.patch.object(cdp, "stop_instance", side_effect=lambda r: order.append("chrome")), \
+        with mock.patch.object(cdp, "stop_instance", side_effect=lambda r, force=False: order.append("chrome")), \
              mock.patch.object(cdp, "stop_xvnc", side_effect=lambda n: order.append(n)):
             cdp.stop_context(dict(self.record(), display=":10"))
             cdp.stop_context(self.record())
@@ -604,6 +604,162 @@ class DisplayTests(IsolatedTest):
              mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=3)) as run:
             self.assertEqual(cdp.xrun(dict(self.record(), display=":10"), "alpha", "xdotool key a"), 3)
         self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], ":10")
+
+
+class SandboxTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        os.environ["HBROWSER_SANDBOX_ROOT"] = str(Path(self.temp.name) / "sandboxes")
+        self.addCleanup(os.environ.pop, "HBROWSER_SANDBOX_ROOT", None)
+        os.environ["HBROWSER_X_TMP"] = str(Path(self.temp.name) / "xtmp")
+        self.addCleanup(os.environ.pop, "HBROWSER_X_TMP", None)
+        patches = [mock.patch.object(cdp, "context_state", return_value="down"),
+                   mock.patch.object(cdp, "port_is_free", return_value=True)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def start(self, owner="claude", purpose="buscar depto"):
+        with mock.patch.object(cdp, "start_instance") as start:
+            slug = cdp.start_sandbox(owner, purpose)
+        return slug, start
+
+    def stop_cleanly(self, slug):
+        with mock.patch.object(cdp, "stop_context"), mock.patch.object(cdp, "profile_locked", return_value=False):
+            cdp.stop_sandbox(slug)
+
+    def test_start_records_who_and_why_on_its_own_display_and_launches_chrome(self):
+        slug, start = self.start()
+        self.assertRegex(slug, r"^sbx-[a-z0-9]{8}$")
+        record = cdp.load_registry()["contexts"][slug]
+        self.assertEqual((record["owner"], record["purpose"], record["sandbox"], record["active"]),
+                         ("claude", "buscar depto", True, True))
+        self.assertIn(cdp.display_number(record), range(50, 90))
+        self.assertTrue(Path(record["data_dir"]).is_relative_to(cdp.sandbox_root()))
+        start.assert_called_once()
+        self.assertTrue(cdp.used_marker(slug).exists())
+
+    def test_soft_cap_refuses_without_closing_anything(self):
+        registry = {"version": 1, "contexts": {f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True)
+                                               for i in range(5)}}
+        cdp.save_registry(registry)
+        with mock.patch.object(cdp, "context_state", return_value="up"), \
+             mock.patch.object(cdp, "start_instance") as start, mock.patch.object(cdp, "stop_context") as stop:
+            with self.assertRaisesRegex(cdp.HBrowserError, "soft cap 6"):
+                cdp.start_sandbox("claude", "otra")
+        start.assert_not_called()
+        stop.assert_not_called()
+        self.assertEqual(len(cdp.load_registry()["contexts"]), 5)
+
+    def test_failed_start_is_rolled_back(self):
+        with mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("Chrome did not become healthy")), \
+             mock.patch.object(cdp, "stop_context"), mock.patch.object(cdp, "profile_locked", return_value=False):
+            with self.assertRaisesRegex(cdp.HBrowserError, "healthy"):
+                cdp.start_sandbox("claude", "x")
+        (slug, record), = cdp.load_registry()["contexts"].items()
+        self.assertFalse(record["active"])
+        self.assertFalse(Path(record["data_dir"]).exists())
+
+    def test_stop_during_start_never_leaves_an_unreachable_chrome(self):
+        real_lock, sneaked = cdp.context_lock, []
+        def stop_sneaks_in(slug, exclusive):
+            if not sneaked:
+                sneaked.append(slug)
+                self.stop_cleanly(slug)
+            return real_lock(slug, exclusive)
+        with mock.patch.object(cdp, "context_lock", side_effect=stop_sneaks_in), \
+             mock.patch.object(cdp, "start_instance") as start:
+            with self.assertRaisesRegex(cdp.HBrowserError, "stopped while starting"):
+                cdp.start_sandbox("claude", "x")
+        start.assert_not_called()
+
+    def test_failed_rollback_is_reported_not_swallowed(self):
+        with mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("Chrome did not become healthy")), \
+             mock.patch.object(cdp, "stop_context", side_effect=cdp.HBrowserError("profile remains locked")), \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaisesRegex(cdp.HBrowserError, "healthy"):
+                cdp.start_sandbox("claude", "x")
+        self.assertIn("rollback", err.getvalue())
+        self.assertIn("--force", err.getvalue())
+
+    def test_cap_counts_sandboxes_still_starting_and_only_live_contexts(self):
+        contexts = {"alpha": self.record("alpha"), "old": self.record("old", active=False, port=9224)}
+        contexts.update({f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True) for i in range(4)})
+        cdp.save_registry({"version": 1, "contexts": contexts})
+        states = {"alpha": "up", "old": "up", "default": "down"}
+        with mock.patch.object(cdp, "context_state", side_effect=lambda r: states[r["data_dir"].rsplit("/", 1)[-1]]
+                               if r["port"] != 9222 else states["default"]):
+            self.assertEqual(cdp.running_contexts(), 1)
+        self.assertEqual(cdp.active_sandboxes(cdp.load_registry()), 4)
+
+    def test_a_stopped_sandbox_says_so(self):
+        slug, _ = self.start()
+        self.stop_cleanly(slug)
+        with self.assertRaisesRegex(cdp.HBrowserError, "stopped and deleted"):
+            cdp.stop_sandbox(slug)
+
+    def test_stop_deletes_profile_recycles_display_but_never_the_port(self):
+        first, _ = self.start()
+        before = cdp.load_registry()["contexts"][first]
+        (Path(before["data_dir"]) / "Cookies").write_text("secret")
+        self.stop_cleanly(first)
+        tomb = cdp.load_registry()["contexts"][first]
+        self.assertFalse(Path(before["data_dir"]).exists())
+        self.assertFalse(tomb["active"])
+        self.assertNotIn("display", tomb)
+        self.assertFalse(cdp.used_marker(first).exists())
+        second, _ = self.start()
+        after = cdp.load_registry()["contexts"][second]
+        self.assertEqual(after["display"], before["display"])
+        self.assertNotEqual(after["port"], before["port"])
+
+    def test_profile_survives_when_chrome_refuses_to_stop(self):
+        slug, _ = self.start()
+        data_dir = Path(cdp.load_registry()["contexts"][slug]["data_dir"])
+        with mock.patch.object(cdp, "stop_context", side_effect=cdp.HBrowserError("did not stop cleanly")):
+            with self.assertRaises(cdp.HBrowserError):
+                cdp.stop_sandbox(slug)
+        self.assertTrue(data_dir.exists())
+        self.assertTrue(cdp.load_registry()["contexts"][slug]["active"])
+
+    def test_purge_never_deletes_outside_the_sandbox_root(self):
+        outside = Path(self.temp.name) / "precious"
+        outside.mkdir()
+        cdp.sandbox_root().mkdir(parents=True)
+        (cdp.sandbox_root() / "sbx-aaaaaaaa").symlink_to(outside)
+        for data_dir in (cdp.sandbox_root() / "sbx-aaaaaaaa", cdp.sandbox_root(), Path(self.temp.name)):
+            with self.subTest(data_dir=data_dir):
+                with self.assertRaisesRegex(cdp.HBrowserError, "refusing to delete"):
+                    cdp.purge_sandbox_profile({"data_dir": str(data_dir)})
+        self.assertTrue(outside.exists())
+
+    def test_ids_are_validated_before_any_use_and_names_are_reserved(self):
+        for bad in ("../profiles/alpha", "sbx-ABCDEFGH", "alpha", "sbx-123"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(cdp.HBrowserError, "not a sandbox id"):
+                    cdp.stop_sandbox(bad)
+        with self.assertRaisesRegex(cdp.HBrowserError, "reserved for sandboxes"):
+            cdp.create_context("sbx-abcdefgh")
+        slug, _ = self.start()
+        with self.assertRaisesRegex(cdp.HBrowserError, "hbrowser sandbox stop"):
+            cdp.remove_context(slug)
+
+    def test_context_list_hides_sandboxes_and_sandbox_list_shows_owner(self):
+        slug, _ = self.start()
+        with contextlib.redirect_stdout(io.StringIO()) as contexts:
+            cdp.list_contexts()
+        with contextlib.redirect_stdout(io.StringIO()) as sandboxes:
+            cdp.list_sandboxes()
+        self.assertNotIn(slug, contexts.getvalue())
+        self.assertIn(f"{slug}\tdown\t:50\towner=claude", sandboxes.getvalue())
+        self.assertIn("purpose=buscar depto", sandboxes.getvalue())
+
+    def test_using_a_sandbox_refreshes_its_last_used_mark(self):
+        slug, _ = self.start()
+        os.utime(cdp.used_marker(slug), (0, 0))
+        with cdp.resolved_context(slug):
+            pass
+        self.assertGreater(cdp.used_marker(slug).stat().st_mtime, 0)
 
 
 def page(target_id, url):
