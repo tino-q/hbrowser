@@ -462,6 +462,150 @@ class LifecycleTests(IsolatedTest):
                 cdp.lifecycle("alpha", "status")
 
 
+class DisplayTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.xtmp = Path(self.temp.name) / "xtmp"
+        (self.xtmp / ".X11-unix").mkdir(parents=True)
+        os.environ["HBROWSER_X_TMP"] = str(self.xtmp)
+        self.addCleanup(os.environ.pop, "HBROWSER_X_TMP", None)
+
+    def fake_pid(self, pid, args):
+        root = Path(self.temp.name) / "proc"
+        (root / str(pid)).mkdir(parents=True)
+        (root / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
+        os.environ["HBROWSER_PROC_ROOT"] = str(root)
+        self.addCleanup(os.environ.pop, "HBROWSER_PROC_ROOT", None)
+
+    def test_allocation_never_reuses_a_display_even_from_removed_contexts_or_live_x(self):
+        old = dict(self.record("old", active=False, port=9224), display=":10", vnc_port=5910)
+        (self.xtmp / ".X11-lock").write_text("")
+        (self.xtmp / ".X11-unix" / "X11").write_text("")
+        self.assertEqual(cdp.allocate_display({"version": 1, "contexts": {"old": old}}), 12)
+
+    def test_set_display_assigns_once_refuses_default_and_running_contexts(self):
+        cdp.save_registry({"version": 1, "contexts": {"alpha": self.record()}})
+        with self.assertRaisesRegex(cdp.HBrowserError, "always uses the physical screen"):
+            cdp.assign_display("default")
+        with mock.patch.object(cdp, "context_state", return_value="up"):
+            with self.assertRaisesRegex(cdp.HBrowserError, "stop it first"):
+                cdp.assign_display("alpha")
+        self.assertNotIn("display", cdp.load_registry()["contexts"]["alpha"])
+        with mock.patch.object(cdp, "context_state", return_value="down"):
+            first = cdp.assign_display("alpha")
+        with mock.patch.object(cdp, "context_state", return_value="up"):
+            second = cdp.assign_display("alpha")
+        self.assertEqual((first["display"], first["vnc_port"]), (":10", 5910))
+        self.assertEqual(second["display"], ":10")
+
+    def launch(self, record):
+        with mock.patch.object(cdp, "inspect_process", return_value=("down", None, [])), \
+             mock.patch.object(cdp, "profile_lock_state", return_value="free"), \
+             mock.patch.object(cdp, "ensure_xvnc") as xvnc, \
+             mock.patch.object(cdp.subprocess, "Popen") as popen, \
+             mock.patch.object(cdp, "wait_for", return_value=True):
+            cdp.start_instance(record)
+        return xvnc, popen.call_args
+
+    def test_chrome_starts_on_its_xvnc_with_gpu_flags_or_on_the_physical_screen(self):
+        xvnc, call = self.launch(dict(self.record(), display=":10", vnc_port=5910))
+        xvnc.assert_called_once_with(10)
+        self.assertEqual(call.kwargs["env"]["DISPLAY"], ":10")
+        self.assertNotIn("XAUTHORITY", call.kwargs["env"])
+        self.assertIn("--use-angle=vulkan", call.args[0])
+
+        xvnc, call = self.launch(self.record())
+        xvnc.assert_not_called()
+        self.assertEqual(call.kwargs["env"]["DISPLAY"], ":0")
+        self.assertNotIn("--use-angle=vulkan", call.args[0])
+
+    def test_xvnc_state_tells_ours_from_stale_and_foreign(self):
+        lock = self.xtmp / ".X10-lock"
+        self.assertEqual(cdp.xvnc_state(10), ("down", None))
+        lock.write_text("      77\n")
+        self.fake_pid(5, ["sleep", "1"])
+        self.assertEqual(cdp.xvnc_state(10), ("stale", 77))
+        self.fake_pid(77, ["/usr/bin/Xvnc", ":10", "-geometry", "1920x1200"])
+        self.assertEqual(cdp.xvnc_state(10), ("owned", 77))
+        lock.write_text("5\n")
+        self.assertEqual(cdp.xvnc_state(10), ("conflict", 5))
+
+    def test_ensure_xvnc_cleans_stale_locks_and_waits_for_its_own_xvnc(self):
+        (self.xtmp / ".X10-lock").write_text("77\n")
+        (self.xtmp / ".X11-unix" / "X10").write_text("")
+        self.fake_pid(90, ["Xvnc", ":10"])
+        def xvnc_comes_up(args, **kwargs):
+            self.assertFalse((self.xtmp / ".X10-lock").exists(), "stale lock must go before launching")
+            (self.xtmp / ".X10-lock").write_text("90\n")
+            (self.xtmp / ".X11-unix" / "X10").write_text("")
+        with mock.patch.object(cdp.subprocess, "Popen", side_effect=xvnc_comes_up) as popen, \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)) as keymap:
+            cdp.ensure_xvnc(10)
+        self.assertEqual(popen.call_args.args[0][:2], ["Xvnc", ":10"])
+        self.assertIn("-localhost", popen.call_args.args[0])
+        self.assertEqual(keymap.call_args.args[0], ["setxkbmap", "-display", ":10", "us"])
+
+    def test_foreign_or_other_users_displays_are_never_touched(self):
+        self.fake_pid(5, ["Xvnc", ":10"])
+        (self.xtmp / ".X10-lock").write_text("5\n")
+        with mock.patch.object(cdp.os, "getuid", return_value=4242):
+            self.assertEqual(cdp.xvnc_state(10), ("conflict", 5))
+            (self.xtmp / ".X10-lock").unlink()
+            (self.xtmp / ".X11-unix" / "X10").write_text("")
+            self.assertEqual(cdp.xvnc_state(10)[0], "conflict")
+            with mock.patch.object(cdp.subprocess, "Popen") as popen, mock.patch.object(cdp.os, "kill") as kill:
+                with self.assertRaisesRegex(cdp.HBrowserError, "not its Xvnc"):
+                    cdp.ensure_xvnc(10)
+                with self.assertRaisesRegex(cdp.HBrowserError, "not its Xvnc"):
+                    cdp.stop_xvnc(10)
+        popen.assert_not_called()
+        kill.assert_not_called()
+        self.assertTrue((self.xtmp / ".X11-unix" / "X10").exists())
+
+    def test_wrong_keyboard_layout_is_an_error_not_silent(self):
+        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="bad")):
+            with self.assertRaisesRegex(cdp.HBrowserError, "setxkbmap"):
+                cdp.ensure_xvnc(10)
+
+    def test_xvnc_survives_when_chrome_refuses_to_stop(self):
+        with mock.patch.object(cdp, "stop_instance", side_effect=cdp.HBrowserError("did not stop cleanly")), \
+             mock.patch.object(cdp, "stop_xvnc") as stop_xvnc:
+            with self.assertRaises(cdp.HBrowserError):
+                cdp.stop_context(dict(self.record(), display=":10"))
+        stop_xvnc.assert_not_called()
+
+    def test_stop_takes_down_xvnc_only_after_chrome_and_only_for_own_displays(self):
+        order = []
+        with mock.patch.object(cdp, "stop_instance", side_effect=lambda r: order.append("chrome")), \
+             mock.patch.object(cdp, "stop_xvnc", side_effect=lambda n: order.append(n)):
+            cdp.stop_context(dict(self.record(), display=":10"))
+            cdp.stop_context(self.record())
+        self.assertEqual(order, ["chrome", 10, "chrome"])
+
+    def test_maximize_on_xvnc_sets_explicit_bounds(self):
+        target = {"id": "T", "type": "page", "webSocketDebuggerUrl": "ws://page", "url": "x"}
+        connection = FakeConnection({"Browser.getWindowForTarget": {"windowId": 7}})
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+             mock.patch.object(cdp, "pick", return_value=target), \
+             mock.patch.object(cdp, "browser_connection", return_value=connection), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cdp.perform_action(dict(self.record(), display=":10"), "maximize", ["T"])
+        self.assertEqual(connection.calls[-1], ("Browser.setWindowBounds", {"windowId": 7, "bounds": {
+            "left": 0, "top": 0, "width": cdp.SCREEN_WIDTH, "height": cdp.SCREEN_HEIGHT}}))
+
+    def test_xrun_refuses_physical_screen_contexts_and_runs_on_the_own_display(self):
+        with self.assertRaisesRegex(cdp.HBrowserError, "no display of its own"):
+            cdp.xrun(self.record(), "alpha", "true")
+        with mock.patch.object(cdp, "xvnc_state", return_value=("down", None)):
+            with self.assertRaisesRegex(cdp.HBrowserError, "not running"):
+                cdp.xrun(dict(self.record(), display=":10"), "alpha", "true")
+        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
+             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=3)) as run:
+            self.assertEqual(cdp.xrun(dict(self.record(), display=":10"), "alpha", "xdotool key a"), 3)
+        self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], ":10")
+
+
 def page(target_id, url):
     return {"id": target_id, "title": target_id, "url": url, "type": "page", "webSocketDebuggerUrl": "ws://" + target_id}
 

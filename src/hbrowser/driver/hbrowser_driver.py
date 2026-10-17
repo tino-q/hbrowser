@@ -29,12 +29,25 @@ from websocket import create_connection
 
 DEFAULT_PORT = 9222
 FIRST_NAMED_PORT = 9223
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 DEFAULT_DESCRIPTION = "Default profile on the physical screen."
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
 STOP_TIMEOUT = float(os.environ.get("HBROWSER_STOP_TIMEOUT", "12"))
 START_TIMEOUT = float(os.environ.get("HBROWSER_START_TIMEOUT", "15"))
+# Named contexts can get their own virtual display (Xvnc); `default` stays on :0.
+FIRST_DISPLAY, LAST_DISPLAY = 10, 49
+SCREEN_WIDTH, SCREEN_HEIGHT = 1920, 1200
+XVNC_KEYMAP = "us"
+# Xvnc has no GLX; ANGLE over Vulkan gives Chrome a GPU-backed renderer so WebGL
+# pages render. Xvnc runs no window manager, so the window is created at the
+# size of the screen instead of being maximized later.
+XVNC_CHROME_FLAGS = [
+    "--use-angle=vulkan",
+    "--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan",
+    "--window-position=0,0",
+    f"--window-size={SCREEN_WIDTH},{SCREEN_HEIGHT}",
+]
 
 
 class HBrowserError(RuntimeError):
@@ -193,6 +206,27 @@ def allocate_port(registry: dict) -> int:
         if port > 65535:
             raise HBrowserError("no free CDP ports remain")
     return port
+
+
+def x_tmp() -> Path:
+    return Path(os.environ.get("HBROWSER_X_TMP", "/tmp"))
+
+
+def display_number(record: dict) -> int | None:
+    display = record.get("display")
+    return int(display.lstrip(":")) if display else None
+
+
+def display_in_use(number: int) -> bool:
+    return (x_tmp() / f".X{number}-lock").exists() or (x_tmp() / ".X11-unix" / f"X{number}").exists()
+
+
+def allocate_display(registry: dict) -> int:
+    reserved = {display_number(item) for item in registry["contexts"].values()}
+    for number in range(FIRST_DISPLAY, LAST_DISPLAY + 1):
+        if number not in reserved and not display_in_use(number) and port_is_free(5900 + number):
+            return number
+    raise HBrowserError(f"no free X displays remain (:{FIRST_DISPLAY}-:{LAST_DISPLAY})")
 
 
 def proc_root() -> Path:
@@ -458,6 +492,81 @@ def signal_validated(pid: int, record: dict, sig: signal.Signals) -> None:
     os.kill(pid, sig)
 
 
+def xvnc_state(number: int) -> tuple[str, int | None]:
+    lock = x_tmp() / f".X{number}-lock"
+    try:
+        pid = int(lock.read_text().strip())
+    except FileNotFoundError:
+        socket_path = x_tmp() / ".X11-unix" / f"X{number}"
+        if not socket_path.exists():
+            return "down", None
+        # A socket without a lock is only our leftover if we own the socket.
+        return ("stale" if socket_path.stat().st_uid == os.getuid() else "conflict"), None
+    except ValueError:
+        return "stale", None
+    if not pid_alive(pid):
+        return "stale", pid
+    arguments = process_arguments(pid)
+    ours = (proc_root() / str(pid)).stat().st_uid == os.getuid()
+    if ours and arguments and Path(arguments[0]).name in ("Xvnc", "Xtigervnc") and f":{number}" in arguments:
+        return "owned", pid
+    return "conflict", pid
+
+
+def clear_stale_display(number: int) -> None:
+    for path in (x_tmp() / f".X{number}-lock", x_tmp() / ".X11-unix" / f"X{number}"):
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+
+
+def ensure_xvnc(number: int) -> None:
+    state, pid = xvnc_state(number)
+    if state == "owned":
+        set_keymap(number)
+        return
+    if state == "conflict":
+        raise HBrowserError(f"display :{number} is held by PID {pid}, which is not its Xvnc; refusing to start")
+    if state == "stale":
+        clear_stale_display(number)
+    log_dir = state_dir() / "logs"
+    ensure_private_dir(log_dir)
+    log_path = log_dir / f"xvnc-{number}.log"
+    with log_path.open("ab") as log:
+        subprocess.Popen(
+            ["Xvnc", f":{number}", "-geometry", f"{SCREEN_WIDTH}x{SCREEN_HEIGHT}", "-depth", "24",
+             "-rfbport", str(5900 + number), "-localhost", "-nolisten", "tcp", "-SecurityTypes", "None"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    socket_path = x_tmp() / ".X11-unix" / f"X{number}"
+    if not wait_for(lambda: xvnc_state(number)[0] == "owned" and socket_path.exists(), START_TIMEOUT):
+        raise HBrowserError(f"Xvnc did not start on display :{number}; see {log_path}")
+    set_keymap(number)
+
+
+def set_keymap(number: int) -> None:
+    # With the wrong layout `xdotool type` silently sends different characters.
+    result = subprocess.run(["setxkbmap", "-display", f":{number}", XVNC_KEYMAP], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise HBrowserError(f"setxkbmap {XVNC_KEYMAP} failed on display :{number}: {result.stderr.strip()}")
+
+
+def stop_xvnc(number: int) -> None:
+    state, pid = xvnc_state(number)
+    if state == "conflict":
+        raise HBrowserError(f"display :{number} is held by PID {pid}, which is not its Xvnc; refusing to stop it")
+    if state == "owned":
+        os.kill(pid, signal.SIGTERM)
+        if not wait_for(lambda: not pid_alive(pid), STOP_TIMEOUT):
+            raise HBrowserError(f"Xvnc PID {pid} on display :{number} did not stop")
+    clear_stale_display(number)
+
+
+def stop_context(record: dict) -> None:
+    stop_instance(record)
+    number = display_number(record)
+    if number is not None:
+        stop_xvnc(number)
+
+
 def stop_instance(record: dict, force: bool = False) -> None:
     state, pid, pids = inspect_process(int(record["port"]), record["data_dir"])
     if state == "down":
@@ -512,9 +621,15 @@ def start_instance(record: dict) -> None:
     log_dir = state_dir() / "logs"
     ensure_private_dir(log_dir)
     log_path = log_dir / f"chrome-{port}.log"
-    log = log_path.open("ab")
+    number = display_number(record)
     env = dict(os.environ)
-    env.update({"DISPLAY": ":0", "XAUTHORITY": str(Path.home() / ".Xauthority")})
+    if number is None:
+        env.update({"DISPLAY": ":0", "XAUTHORITY": str(Path.home() / ".Xauthority")})
+    else:
+        ensure_xvnc(number)
+        env["DISPLAY"] = f":{number}"
+        env.pop("XAUTHORITY", None)
+    log = log_path.open("ab")
     command = [
         os.environ.get("HBROWSER_CHROME_BIN", "google-chrome-stable"),
         f"--remote-debugging-port={port}",
@@ -526,6 +641,7 @@ def start_instance(record: dict) -> None:
         "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows",
         "--disable-features=IntensiveWakeUpThrottling",
+        *(XVNC_CHROME_FLAGS if number is not None else []),
         "about:blank",
     ]
     try:
@@ -574,6 +690,28 @@ def create_context(name: str) -> dict:
             return record
 
 
+def assign_display(name: str) -> dict:
+    slug = normalize_name(name)
+    if slug == "default":
+        raise HBrowserError("context 'default' always uses the physical screen :0")
+    with registry_lock(True):
+        registry = load_registry()
+        with context_lock(slug, True):
+            record = context_record(slug, registry)
+            if record.get("display"):
+                return record
+            state = context_state(record)
+            if state == "conflict":
+                raise HBrowserError(f"context '{slug}' has a port conflict on {record['port']}; resolve it before assigning a display")
+            if state != "down":
+                raise HBrowserError(f"context '{slug}' is running on :0; stop it first: hbrowser -c {slug} stop")
+            number = allocate_display(registry)
+            record.update({"display": f":{number}", "vnc_port": 5900 + number})
+            registry["contexts"][slug] = record
+            save_registry(registry)
+            return record
+
+
 def context_state(record: dict) -> str:
     state, _, _ = inspect_process(int(record["port"]), record["data_dir"])
     if state == "conflict":
@@ -606,6 +744,8 @@ def public_manifest(slug: str, record: dict) -> dict:
         "data_dir": record["data_dir"],
         "active": record.get("active", True),
         "description": record.get("description", ""),
+        "display": record.get("display", ":0"),
+        **({"vnc": f"127.0.0.1:{record['vnc_port']}"} if record.get("vnc_port") else {}),
     }
 
 
@@ -638,7 +778,7 @@ def remove_context(name: str) -> None:
         registry = load_registry()
         with context_lock(slug, True):
             record = context_record(slug, registry)
-            stop_instance(record)
+            stop_context(record)
             record["active"] = False
             registry["contexts"][slug] = record
             save_registry(registry)
@@ -652,7 +792,7 @@ def lifecycle(slug: str, action: str, force: bool = False) -> None:
             start_instance(record)
             print(f"Chrome up on :{record['port']} ({slug})")
         elif action == "stop":
-            stop_instance(record)
+            stop_context(record)
             print(f"Chrome stopped on :{record['port']} ({slug})")
         else:
             state, pid, pids = inspect_process(int(record["port"]), record["data_dir"])
@@ -664,7 +804,7 @@ def lifecycle(slug: str, action: str, force: bool = False) -> None:
             version = browser_version(int(record["port"]))
             if version is None:
                 raise HBrowserError(f"Chrome PID {pid} owns context '{slug}' but CDP on port {record['port']} is not responding")
-            print("CDP OK —", version.get("Browser", "Chrome"), f"(context {slug}, port {record['port']})")
+            print("CDP OK —", version.get("Browser", "Chrome"), f"(context {slug}, port {record['port']}, display {record.get('display', ':0')})")
 
 def new_screenshot_path() -> str:
     directory = state_dir() / "shots"
@@ -699,7 +839,10 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             connection.cmd("Target.activateTarget", targetId=target["id"])
             if action == "maximize":
                 window = connection.cmd("Browser.getWindowForTarget", targetId=target["id"])
-                connection.cmd("Browser.setWindowBounds", windowId=window["windowId"], bounds={"windowState": "maximized"})
+                # Without a window manager (Xvnc) the "maximized" state does nothing.
+                bounds = ({"windowState": "maximized"} if display_number(record) is None
+                          else {"left": 0, "top": 0, "width": SCREEN_WIDTH, "height": SCREEN_HEIGHT})
+                connection.cmd("Browser.setWindowBounds", windowId=window["windowId"], bounds=bounds)
         finally:
             connection.close()
         print("maximized" if action == "maximize" else "focused")
@@ -779,7 +922,7 @@ def require_args(args: list[str], minimum: int, usage: str) -> None:
 
 
 def context_command(args: list[str]) -> None:
-    require_args(args, 1, "hbrowser context <create|list|show|describe|remove> ...")
+    require_args(args, 1, "hbrowser context <create|list|show|describe|set-display|remove> ...")
     action, rest = args[0], args[1:]
     if action == "create":
         require_args(rest, 1, "hbrowser context create <name>")
@@ -799,12 +942,29 @@ def context_command(args: list[str]) -> None:
         values = sub.parse_args(rest)
         update_description(values.name, values.description)
         show_context(values.name)
+    elif action == "set-display":
+        require_args(rest, 1, "hbrowser context set-display <name>")
+        record = assign_display(rest[0])
+        slug = normalize_name(rest[0])
+        print(f"context {slug} on display {record['display']} (VNC 127.0.0.1:{record['vnc_port']}); start it with: hbrowser -c {slug} up")
     elif action == "remove":
         require_args(rest, 1, "hbrowser context remove <name>")
         remove_context(rest[0])
         print(f"context {normalize_name(rest[0])} inactive; profile and port retained")
     else:
         raise HBrowserError(f"unknown context command: {action}")
+
+
+def xrun(record: dict, slug: str, command: str) -> int:
+    number = display_number(record)
+    if number is None:
+        hint = "" if slug == "default" else f", or give it one: hbrowser context set-display {slug}"
+        raise HBrowserError(f"context '{slug}' has no display of its own (it uses :0); use hbrowser run{hint}")
+    if xvnc_state(number)[0] != "owned":
+        raise HBrowserError(f"display :{number} is not running; start it with: hbrowser -c {slug} up")
+    env = dict(os.environ, DISPLAY=f":{number}")
+    env.pop("XAUTHORITY", None)
+    return subprocess.run(command, shell=True, env=env).returncode
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -826,6 +986,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise HBrowserError(f"usage: hbrowser [-c name] {action}")
             lifecycle(slug, action, force=args == ["--force"])
             return 0
+        if action == "xrun":
+            require_args(args, 1, "hbrowser [-c name] xrun '<cmd>'")
+            with resolved_context(slug, exclusive=False) as record:
+                pass
+            return xrun(record, slug, arg_or_stdin(args[0]))
         minimum = {"nav": 1, "new": 1, "eval": 1, "click": 1, "key": 1, "targets": 0, "cookies": 0, "title": 0, "close": 1, "shot": 1, "shot-auto": 0, "maximize": 0, "focus": 0}
         if action not in minimum:
             raise HBrowserError(f"unknown action: {action}")
