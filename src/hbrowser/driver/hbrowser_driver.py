@@ -29,7 +29,7 @@ from websocket import create_connection
 
 DEFAULT_PORT = 9222
 FIRST_NAMED_PORT = 9223
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_DESCRIPTION = "Default profile on the physical screen."
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
@@ -315,7 +315,41 @@ def pick(port: int, target_id: str | None = None):
             if target["id"] == target_id:
                 return target
         raise HBrowserError(f"target {target_id} not found in the selected context")
-    return targets[0]
+    if len(targets) == 1 and targets[0].get("url") == "about:blank":
+        return targets[0]
+    listing = "\n".join(f'  {t["id"]}  {t.get("title", "")[:40]:40}  {t["url"]}' for t in targets)
+    raise HBrowserError(
+        "no target given: pass a target id (never guessed, another job may own the tab).\n"
+        f"Open pages:\n{listing}\n"
+        "Use `hbrowser open <url>` to get your own tab id.")
+
+
+def cookie_matches(cookie: dict, url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if cookie.get("partitionKey"):
+        return False
+    domain = cookie.get("domain", "").lower()
+    if domain.startswith("."):
+        bare = domain[1:]
+        if host != bare and not host.endswith("." + bare):
+            return False
+    elif host != domain:
+        return False
+    path = parts.path or "/"
+    cookie_path = cookie.get("path") or "/"
+    if path != cookie_path and not path.startswith(cookie_path.rstrip("/") + "/"):
+        return False
+    return not cookie.get("secure") or parts.scheme == "https"
+
+
+def browser_cookies(port: int, url: str) -> list[dict]:
+    connection = browser_connection(port)
+    try:
+        cookies = connection.cmd("Storage.getCookies").get("cookies", [])
+    finally:
+        connection.close()
+    return [cookie for cookie in cookies if cookie_matches(cookie, url)]
 
 
 def arg_or_stdin(value: str) -> str:
@@ -488,6 +522,10 @@ def start_instance(record: dict) -> None:
         f"--user-data-dir={record['data_dir']}",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-features=IntensiveWakeUpThrottling",
         "about:blank",
     ]
     try:
@@ -665,6 +703,15 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
         finally:
             connection.close()
         print("maximized" if action == "maximize" else "focused")
+        return
+
+    if action == "cookies" and not (len(args) > 1 and args[1]):
+        url = args[0] if args else ""
+        if not url or url == "-":
+            raise HBrowserError("usage: hbrowser cookies <url> [target] (a URL is required without a target)")
+        if not urllib.parse.urlsplit(url).hostname:
+            raise HBrowserError(f"cookies: URL needs a scheme (https://...): {url}")
+        print(json.dumps(browser_cookies(port, url), ensure_ascii=False))
         return
 
     target_offset = {"nav": 1, "eval": 1, "click": 1, "key": 1, "cookies": 1, "shot": 1, "shot-auto": 0}[action]

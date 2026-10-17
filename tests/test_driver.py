@@ -54,7 +54,7 @@ class NameAndSelectionTests(IsolatedTest):
     def test_protocol_version_is_available_without_a_context(self):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cdp.main(["protocol-version"]), 0)
-        self.assertEqual(output.getvalue(), "1\n")
+        self.assertEqual(output.getvalue(), f"{cdp.PROTOCOL_VERSION}\n")
 
     def test_unknown_or_inactive_context_never_falls_back_to_default(self):
         cdp.save_registry({"version": 1, "contexts": {"old": self.record("old", active=False)}})
@@ -460,6 +460,109 @@ class LifecycleTests(IsolatedTest):
              mock.patch.object(cdp, "browser_version", return_value=None):
             with self.assertRaisesRegex(cdp.HBrowserError, "PID 42.*not responding"):
                 cdp.lifecycle("alpha", "status")
+
+
+def page(target_id, url):
+    return {"id": target_id, "title": target_id, "url": url, "type": "page", "webSocketDebuggerUrl": "ws://" + target_id}
+
+
+class TargetSelectionTests(unittest.TestCase):
+    def pick(self, pages, target_id=None):
+        with mock.patch.object(cdp, "pages", return_value=pages):
+            return cdp.pick(9222, target_id)
+
+    def test_explicit_target_is_returned_among_many(self):
+        tabs = [page("A", "https://one.test/"), page("B", "https://x/")]
+        self.assertEqual(self.pick(tabs, "B")["id"], "B")
+
+    def test_unknown_target_fails(self):
+        with self.assertRaisesRegex(cdp.HBrowserError, "not found"):
+            self.pick([page("A", "https://x/")], "Z")
+
+    def test_without_target_never_guesses_a_real_page(self):
+        # A command without a target once landed on a tab that a scheduled job was using.
+        for tabs in ([page("A", "https://one.test/")], [page("A", "https://one.test/"), page("B", "about:blank")]):
+            with self.assertRaisesRegex(cdp.HBrowserError, "no target given(.|\n)*A  "):
+                self.pick(tabs)
+
+    def test_without_target_uses_lone_blank_page(self):
+        self.assertEqual(self.pick([page("A", "about:blank")])["id"], "A")
+
+    def test_no_pages_fails(self):
+        with self.assertRaisesRegex(cdp.HBrowserError, "no page targets"):
+            self.pick([])
+
+
+class CookieTests(IsolatedTest):
+    COOKIES = [
+        {"name": "host", "value": "1", "domain": "app.example.com", "path": "/", "secure": True},
+        {"name": "dom", "value": "2", "domain": ".example.com", "path": "/", "secure": False},
+        {"name": "other_host", "value": "3", "domain": "www.example.com", "path": "/", "secure": False},
+        {"name": "deep", "value": "4", "domain": "app.example.com", "path": "/v2", "secure": False},
+        {"name": "lookalike", "value": "5", "domain": ".evilexample.com", "path": "/", "secure": False},
+    ]
+
+    def names(self, url):
+        return [c["name"] for c in self.COOKIES if cdp.cookie_matches(c, url)]
+
+    def test_url_matching_follows_cookie_scope(self):
+        self.assertEqual(self.names("https://app.example.com"), ["host", "dom"])
+        self.assertEqual(self.names("https://app.example.com/v2/reservations"), ["host", "dom", "deep"])
+        self.assertEqual(self.names("https://app.example.com/v2x"), ["host", "dom"])
+        self.assertEqual(self.names("http://app.example.com/"), ["dom"])
+
+    def test_cookies_without_target_read_profile_without_touching_tabs(self):
+        connection = FakeConnection({"Storage.getCookies": {"cookies": self.COOKIES}})
+        output = io.StringIO()
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+             mock.patch.object(cdp, "pages", return_value=[page("A", "https://one.test/"), page("B", "https://x/")]), \
+             mock.patch.object(cdp, "browser_connection", return_value=connection), \
+             mock.patch.object(cdp, "CDP") as page_connection, \
+             contextlib.redirect_stdout(output):
+            cdp.perform_action(self.record(), "cookies", ["https://app.example.com"])
+        self.assertEqual([c["name"] for c in json.loads(output.getvalue())], ["host", "dom"])
+        page_connection.assert_not_called()
+        self.assertTrue(connection.closed)
+
+    def test_cookies_without_target_require_a_url(self):
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})):
+            with self.assertRaisesRegex(cdp.HBrowserError, "URL is required"):
+                cdp.perform_action(self.record(), "cookies", [])
+
+    def test_partitioned_cookies_are_not_sent_as_first_party(self):
+        cookie = {"name": "partitioned", "value": "x", "domain": ".example.com", "path": "/", "secure": True,
+                  "partitionKey": {"topLevelSite": "https://other.example", "hasCrossSiteAncestor": False}}
+        self.assertFalse(cdp.cookie_matches(cookie, "https://app.example.com"))
+
+    def test_cookies_with_target_keep_per_page_lookup(self):
+        connection = FakeConnection({"Network.getCookies": {"cookies": [{"name": "a"}]}})
+        output = io.StringIO()
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+             mock.patch.object(cdp, "pages", return_value=[page("A", "https://one.test/"), page("B", "https://x/")]), \
+             mock.patch.object(cdp, "CDP", return_value=connection), \
+             contextlib.redirect_stdout(output):
+            cdp.perform_action(self.record(), "cookies", ["https://one.test/", "B"])
+        self.assertEqual(connection.calls, [("Network.getCookies", {"urls": ["https://one.test/"]})])
+
+    def test_cookies_without_scheme_fail_instead_of_returning_nothing(self):
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})):
+            with self.assertRaisesRegex(cdp.HBrowserError, "scheme"):
+                cdp.perform_action(self.record(), "cookies", ["app.example.com"])
+
+    def test_wrapper_argv_without_target_fails_for_every_page_action(self):
+        # The wrapper passes "" when no target is given (hbrowser: "${2:-}").
+        tabs = [page("A", "https://one.test/"), page("B", "https://x/")]
+        for action, args in (("nav", ["-", ""]), ("eval", ["-", ""]), ("click", ["-", ""]), ("key", ["k", ""]),
+                             ("title", [""]), ("shot-auto", [""]), ("focus", [""])):
+            with self.subTest(action=action), \
+                 mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+                 mock.patch.object(cdp, "pages", return_value=tabs), \
+                 mock.patch.object(cdp, "CDP") as page_connection, \
+                 mock.patch.object(cdp, "browser_connection") as browser:
+                with self.assertRaisesRegex(cdp.HBrowserError, "no target given"):
+                    cdp.perform_action(self.record(), action, args)
+                page_connection.assert_not_called()
+                browser.assert_not_called()
 
 
 if __name__ == "__main__":
