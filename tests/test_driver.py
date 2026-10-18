@@ -658,6 +658,8 @@ class DisplayTests(IsolatedTest):
             cdp.ensure_xvnc(10)
         self.assertEqual(popen.call_args.args[0][:2], ["Xvnc", ":10"])
         self.assertIn("-localhost", popen.call_args.args[0])
+        # A viewer must not shrink the screen: Chrome would not follow and would be cut off.
+        self.assertIn("-AcceptSetDesktopSize=0", popen.call_args.args[0])
         self.assertEqual(keymap.call_args.args[0], ["setxkbmap", "-display", ":10", "us"])
 
     def test_foreign_or_other_users_displays_are_never_touched(self):

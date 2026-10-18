@@ -608,7 +608,9 @@ def ensure_xvnc(number: int, view_only: bool = False) -> None:
             ["Xvnc", f":{number}", "-geometry", f"{SCREEN_WIDTH}x{SCREEN_HEIGHT}", "-depth", "24",
              "-rfbport", str(5900 + number), "-localhost", "-nolisten", "tcp", "-SecurityTypes", "None",
              # Xvnc only lets AcceptKeyEvents change at runtime if AllowOverride lists it.
-             *(xvnc_view_only_args() if view_only else [])],
+             # No viewer may resize the desktop: Chrome keeps its size, and anything
+             # outside a shrunken screen would be invisible.
+             *(xvnc_view_only_args() if view_only else ["-AcceptSetDesktopSize=0"])],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     socket_path = x_tmp() / ".X11-unix" / f"X{number}"
     if not wait_for(lambda: xvnc_state(number)[0] == "owned" and socket_path.exists(), START_TIMEOUT):
