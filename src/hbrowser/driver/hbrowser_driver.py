@@ -31,7 +31,7 @@ from websocket import create_connection
 
 DEFAULT_PORT = 9222
 FIRST_NAMED_PORT = 9223
-PROTOCOL_VERSION = 7
+PROTOCOL_VERSION = 8
 DEFAULT_DESCRIPTION = "Default profile on the physical screen."
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
@@ -404,6 +404,36 @@ def browser_cookies(port: int, url: str) -> list[dict]:
     finally:
         connection.close()
     return [cookie for cookie in cookies if cookie_matches(cookie, url)]
+
+
+# Pause between input events, so pages see them as separate events.
+INPUT_PAUSE = 0.05
+# name -> (key, code, windowsVirtualKeyCode, text). Text is what the key inserts.
+KEYS = {
+    "f": ("f", "KeyF", 70, "f"), "k": ("k", "KeyK", 75, "k"), "j": ("j", "KeyJ", 74, "j"),
+    "l": ("l", "KeyL", 76, "l"), "m": ("m", "KeyM", 77, "m"), "space": (" ", "Space", 32, " "),
+    "Escape": ("Escape", "Escape", 27, ""), "ArrowRight": ("ArrowRight", "ArrowRight", 39, ""),
+    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, ""), "Enter": ("Enter", "Enter", 13, "\r"),
+    "Tab": ("Tab", "Tab", 9, ""), "Backspace": ("Backspace", "Backspace", 8, ""),
+}
+# Follows open shadow roots and same-origin iframes. A cross-origin iframe can't be
+# inspected from here, so it counts as editable (embedded payment/login forms).
+FOCUSED_EDITABLE = """(()=>{let e=document.activeElement;
+while(e){if(e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;continue}
+if(e.tagName==="IFRAME"){let d;try{d=e.contentDocument}catch(x){}if(!d)return true;e=d.activeElement;continue}break}
+if(!e||e.disabled||e.readOnly)return false;
+if(e.isContentEditable||e.tagName==="TEXTAREA")return true;
+return e.tagName==="INPUT"&&!/^(checkbox|radio|button|submit|reset|file|image|range|color|hidden)$/.test(e.type)})()"""
+
+
+def input_pause() -> None:
+    time.sleep(INPUT_PAUSE)
+
+
+def press_key(connection: "CDP", key: str, code: str, vk: int, text: str) -> None:
+    connection.cmd("Input.dispatchKeyEvent", type="keyDown" if text else "rawKeyDown", key=key, code=code,
+                   windowsVirtualKeyCode=vk, text=text)
+    connection.cmd("Input.dispatchKeyEvent", type="keyUp", key=key, code=code, windowsVirtualKeyCode=vk)
 
 
 def arg_or_stdin(value: str) -> str:
@@ -927,7 +957,7 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
         print(json.dumps(browser_cookies(port, url), ensure_ascii=False))
         return
 
-    target_offset = {"nav": 1, "eval": 1, "click": 1, "key": 1, "cookies": 1, "shot": 1, "shot-auto": 0}[action]
+    target_offset = {"nav": 1, "eval": 1, "click": 1, "key": 1, "type": 1, "cookies": 1, "shot": 1, "shot-auto": 0}[action]
     target_id = args[target_offset] if len(args) > target_offset and args[target_offset] else None
     target = pick(port, target_id)
     connection = CDP(target["webSocketDebuggerUrl"])
@@ -953,16 +983,29 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             rect = connection.cmd("Runtime.evaluate", returnByValue=True, expression=expression)["result"].get("value")
             if not rect:
                 raise HBrowserError("selector not found: " + selector)
+            # Real order: the pointer arrives (hover), then press and release.
+            connection.cmd("Input.dispatchMouseEvent", type="mouseMoved", x=rect["x"], y=rect["y"])
             for event in ("mousePressed", "mouseReleased"):
+                input_pause()
                 connection.cmd("Input.dispatchMouseEvent", type=event, x=rect["x"], y=rect["y"], button="left", clickCount=1)
             print(f'clicked {selector} @ {round(rect["x"])},{round(rect["y"])}')
         elif action == "key":
-            spec = {"f": ("f", "KeyF", 70), "k": ("k", "KeyK", 75), "j": ("j", "KeyJ", 74), "l": ("l", "KeyL", 76), "m": ("m", "KeyM", 77), "space": (" ", "Space", 32), "Escape": ("Escape", "Escape", 27), "ArrowRight": ("ArrowRight", "ArrowRight", 39), "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37)}
             name = args[0]
-            key, code, vk = spec.get(name, (name, name, 0))
-            connection.cmd("Input.dispatchKeyEvent", type="keyDown", key=key, code=code, windowsVirtualKeyCode=vk, text=key if len(key) == 1 else "")
-            connection.cmd("Input.dispatchKeyEvent", type="keyUp", key=key, code=code, windowsVirtualKeyCode=vk)
+            press_key(connection, *KEYS.get(name, (name, name, 0, name if len(name) == 1 else "")))
             print("key:", name)
+        elif action == "type":
+            text = arg_or_stdin(args[0]).replace("\r\n", "\n").replace("\r", "\n")
+            # Typing with nothing focused goes nowhere and exits 0: fail instead.
+            if not connection.cmd("Runtime.evaluate", returnByValue=True, expression=FOCUSED_EDITABLE)["result"].get("value"):
+                raise HBrowserError("type: no editable element has focus; `hbrowser click` the field first")
+            named = {"\n": KEYS["Enter"], "\t": KEYS["Tab"]}
+            for done, char in enumerate(text):
+                try:
+                    press_key(connection, *named.get(char, (char, "", 0, char)))
+                except Exception as exc:  # a submit (Enter) can navigate and drop the socket
+                    raise HBrowserError(f"type: stopped after {done} of {len(text)} chars: {exc}") from exc
+                input_pause()
+            print(f"typed {len(text)} chars")
         elif action == "cookies":
             url = args[0] if args else ""
             params = {"urls": [url]} if url and url != "-" else {}
@@ -1382,7 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
             with resolved_context(slug, exclusive=False) as record:
                 pass
             return xrun(record, slug, arg_or_stdin(args[0]))
-        minimum = {"nav": 1, "new": 1, "eval": 1, "click": 1, "key": 1, "targets": 0, "cookies": 0, "title": 0, "close": 1, "shot": 1, "shot-auto": 0, "maximize": 0, "focus": 0}
+        minimum = {"nav": 1, "new": 1, "eval": 1, "click": 1, "key": 1, "type": 1, "targets": 0, "cookies": 0, "title": 0, "close": 1, "shot": 1, "shot-auto": 0, "maximize": 0, "focus": 0}
         if action not in minimum:
             raise HBrowserError(f"unknown action: {action}")
         require_args(args, minimum[action], f"hbrowser [-c name] {action}")

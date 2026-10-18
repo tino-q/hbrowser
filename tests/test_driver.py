@@ -1017,6 +1017,7 @@ class CookieTests(IsolatedTest):
         # The wrapper passes "" when no target is given (hbrowser: "${2:-}").
         tabs = [page("A", "https://one.test/"), page("B", "https://x/")]
         for action, args in (("nav", ["-", ""]), ("eval", ["-", ""]), ("click", ["-", ""]), ("key", ["k", ""]),
+                             ("type", ["-", ""]),
                              ("title", [""]), ("shot-auto", [""]), ("focus", [""])):
             with self.subTest(action=action), \
                  mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
@@ -1027,6 +1028,57 @@ class CookieTests(IsolatedTest):
                     cdp.perform_action(self.record(), action, args)
                 page_connection.assert_not_called()
                 browser.assert_not_called()
+
+
+class InputTests(IsolatedTest):
+    """Clicks and typing must reach the page as real input, not as JS-built events."""
+
+    def run_action(self, action, args, focused_editable=True, point=None):
+        connection = FakeConnection({"Runtime.evaluate": {"result": {"value": point or focused_editable}}})
+        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
+             mock.patch.object(cdp, "pages", return_value=[page("A", "https://x/")]), \
+             mock.patch.object(cdp, "CDP", return_value=connection), \
+             mock.patch.object(cdp.time, "sleep"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cdp.perform_action(self.record(), action, args)
+        return [(method, params) for method, params in connection.calls if method.startswith("Input.")]
+
+    def test_click_moves_the_mouse_to_the_element_before_pressing(self):
+        events = self.run_action("click", ["#ok", "A"], point={"x": 10, "y": 20})
+        self.assertEqual([p["type"] for _, p in events], ["mouseMoved", "mousePressed", "mouseReleased"])
+        self.assertTrue(all((p["x"], p["y"]) == (10, 20) for _, p in events))
+
+    def test_type_sends_each_character_as_a_key_press_including_uppercase_accents(self):
+        # xdotool can lowercase an accented capital on some layouts; CDP must not.
+        events = self.run_action("type", ["\u00d1u \u00c1", "A"])
+        downs = [p["text"] for _, p in events if p["type"] == "keyDown"]
+        self.assertEqual(downs, ["\u00d1", "u", " ", "\u00c1"])
+        self.assertEqual([p["type"] for _, p in events], ["keyDown", "keyUp"] * 4)
+
+    def test_type_turns_a_newline_into_enter(self):
+        events = self.run_action("type", ["a\nb", "A"])
+        enter = [p for _, p in events if p["type"] == "keyDown"][1]
+        self.assertEqual((enter["key"], enter["text"], enter["windowsVirtualKeyCode"]), ("Enter", "\r", 13))
+
+    def test_type_maps_crlf_to_one_enter_and_tab_to_the_tab_key(self):
+        events = self.run_action("type", ["a\r\nb\tc", "A"])
+        keys = [p["key"] for _, p in events if p["type"] in ("keyDown", "rawKeyDown")]
+        self.assertEqual(keys, ["a", "Enter", "b", "Tab", "c"])
+
+    def test_keys_without_text_are_raw_key_downs(self):
+        # A keyDown that carries no text is what Chrome expects as rawKeyDown (Backspace, Tab, arrows).
+        down = self.run_action("key", ["Backspace", "A"])[0][1]
+        self.assertEqual(down["type"], "rawKeyDown")
+
+    def test_type_without_a_focused_field_fails_without_sending_keys(self):
+        with self.assertRaisesRegex(cdp.HBrowserError, "focus"):
+            self.run_action("type", ["secret", "A"], focused_editable=False)
+
+    def test_key_knows_the_form_keys(self):
+        for name, vk in (("Enter", 13), ("Tab", 9), ("Backspace", 8)):
+            with self.subTest(key=name):
+                down = self.run_action("key", [name, "A"])[0][1]
+                self.assertEqual((down["key"], down["windowsVirtualKeyCode"]), (name, vk))
 
 
 if __name__ == "__main__":
