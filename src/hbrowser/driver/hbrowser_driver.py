@@ -43,7 +43,7 @@ FIRST_DISPLAY, LAST_DISPLAY = 10, 49
 # CDP ports never are: a late command cannot land on a different identity.
 SANDBOX_RE = re.compile(r"^sbx-[a-z0-9]{8}$")
 FIRST_SANDBOX_DISPLAY, LAST_SANDBOX_DISPLAY = 50, 89
-MAX_CHROME = int(os.environ.get("HBROWSER_MAX_CHROME", "6"))
+MAX_CHROME = int(os.environ.get("HBROWSER_MAX_CHROME", "10"))
 # An empty profile shows the "Chrome is out of date" banner and the Translate
 # prompt, and both cover the screen for whoever is watching. A flag suppresses
 # the first one; the second one needs a profile preference.

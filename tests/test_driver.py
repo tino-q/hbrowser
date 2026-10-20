@@ -766,15 +766,15 @@ class SandboxTests(IsolatedTest):
 
     def test_soft_cap_refuses_without_closing_anything(self):
         registry = {"version": 1, "contexts": {f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True)
-                                               for i in range(5)}}
+                                               for i in range(cdp.MAX_CHROME - 1)}}
         cdp.save_registry(registry)
         with mock.patch.object(cdp, "context_state", return_value="up"), \
              mock.patch.object(cdp, "start_instance") as start, mock.patch.object(cdp, "stop_context") as stop:
-            with self.assertRaisesRegex(cdp.HBrowserError, "soft cap 6"):
+            with self.assertRaisesRegex(cdp.HBrowserError, f"soft cap {cdp.MAX_CHROME}"):
                 cdp.start_sandbox("claude", "otra")
         start.assert_not_called()
         stop.assert_not_called()
-        self.assertEqual(len(cdp.load_registry()["contexts"]), 5)
+        self.assertEqual(len(cdp.load_registry()["contexts"]), cdp.MAX_CHROME - 1)
 
     def test_failed_start_is_rolled_back(self):
         with mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("Chrome did not become healthy")), \
