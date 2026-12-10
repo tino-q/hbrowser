@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""hbrowser driver: persistent Chrome contexts and CDP actions on the browser host.
+"""hbrowser driver: persistent Chrome contexts, sandboxes and CDP actions.
 
-Public contexts are independent Chrome processes with persistent user-data dirs;
-they are not ephemeral CDP BrowserContexts.
+This file runs on the browser host. The client copies it there as a single
+file, so it only uses the standard library plus `websocket-client`, and it
+takes all of its configuration from HBROWSER_* environment variables.
+
+A context is an independent Chrome process with a persistent user-data dir;
+it is not an ephemeral CDP BrowserContext.
 """
 
 from __future__ import annotations
@@ -38,20 +42,35 @@ NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
 STOP_TIMEOUT = float(os.environ.get("HBROWSER_STOP_TIMEOUT", "12"))
 START_TIMEOUT = float(os.environ.get("HBROWSER_START_TIMEOUT", "15"))
+
+
+def env_range(name: str, default: str) -> tuple[int, int]:
+    first, _, last = os.environ.get(name, default).partition("-")
+    return int(first), int(last)
+
+
+def env_geometry(name: str, default: str) -> tuple[int, int]:
+    width, _, height = os.environ.get(name, default).lower().partition("x")
+    return int(width), int(height)
+
+
 # Named contexts can get their own virtual display (Xvnc); `default` stays on :0.
-FIRST_DISPLAY, LAST_DISPLAY = 10, 49
+FIRST_DISPLAY, LAST_DISPLAY = env_range("HBROWSER_DISPLAY_RANGE", "10-49")
 # Sandboxes are throwaway Chromes, each on its own Xvnc. Displays are recycled,
 # CDP ports never are: a late command cannot land on a different identity.
 SANDBOX_RE = re.compile(r"^sbx-[a-z0-9]{8}$")
-FIRST_SANDBOX_DISPLAY, LAST_SANDBOX_DISPLAY = 50, 89
+FIRST_SANDBOX_DISPLAY, LAST_SANDBOX_DISPLAY = env_range("HBROWSER_SANDBOX_DISPLAY_RANGE", "50-89")
 MAX_CHROME = int(os.environ.get("HBROWSER_MAX_CHROME", "10"))
 # An empty profile shows the "Chrome is out of date" banner and the Translate
 # prompt, and both cover the screen for whoever is watching. A flag suppresses
 # the first one; the second one needs a profile preference.
 SANDBOX_CHROME_FLAGS = ["--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT"]
 SANDBOX_PREFERENCES = {"translate": {"enabled": False}}
-SCREEN_WIDTH, SCREEN_HEIGHT = 1920, 1200
-XVNC_KEYMAP = "us"
+SCREEN_WIDTH, SCREEN_HEIGHT = env_geometry("HBROWSER_GEOMETRY", "1920x1200")
+XVNC_KEYMAP = os.environ.get("HBROWSER_KEYMAP", "us")
+# Fixed pause between input events, so pages see them as separate events. 0 disables it.
+INPUT_PAUSE = int(os.environ.get("HBROWSER_INPUT_PAUSE_MS", "50")) / 1000
+EXTRA_CHROME_FLAGS = json.loads(os.environ.get("HBROWSER_CHROME_FLAGS", "[]"))
 # Xvnc has no GLX; ANGLE over Vulkan gives Chrome a GPU-backed renderer so WebGL
 # pages render. Xvnc runs no window manager, so the window is created at the
 # size of the screen instead of being maximized later.
@@ -80,7 +99,7 @@ def sandbox_root() -> Path:
 
 
 def default_data_dir() -> Path:
-    return Path(os.environ.get("HBROWSER_DEFAULT_DATA_DIR", "~/.chrome-cdp")).expanduser()
+    return Path(os.environ.get("HBROWSER_DEFAULT_DATA_DIR", "~/.local/share/hbrowser/profiles/default")).expanduser()
 
 
 def registry_path() -> Path:
@@ -418,8 +437,6 @@ def browser_cookies(port: int, url: str) -> list[dict]:
     return [cookie for cookie in cookies if cookie_matches(cookie, url)]
 
 
-# Pause between input events, so pages see them as separate events.
-INPUT_PAUSE = 0.05
 # name -> (key, code, windowsVirtualKeyCode, text). Text is what the key inserts.
 KEYS = {
     "f": ("f", "KeyF", 70, "f"),
@@ -446,7 +463,8 @@ return e.tagName==="INPUT"&&!/^(checkbox|radio|button|submit|reset|file|image|ra
 
 
 def input_pause() -> None:
-    time.sleep(INPUT_PAUSE)
+    if INPUT_PAUSE:
+        time.sleep(INPUT_PAUSE)
 
 
 def press_key(connection: CDP, key: str, code: str, vk: int, text: str) -> None:
@@ -766,6 +784,7 @@ def start_instance(record: dict) -> None:
         "--disable-features=IntensiveWakeUpThrottling",
         *(XVNC_CHROME_FLAGS if number is not None else []),
         *(SANDBOX_CHROME_FLAGS if record.get("sandbox") else []),
+        *EXTRA_CHROME_FLAGS,
         "about:blank",
     ]
     try:
@@ -1499,7 +1518,7 @@ def vnc_control(record: dict, slug: str, mode: str, minutes: int = VNC_CONTROL_D
                 [
                     "sh",
                     "-c",
-                    f"sleep {minutes * 60 + 2}; exec python3 {shlex.quote(str(Path(__file__).resolve()))} --context {shlex.quote(slug)} vnc-control expire",
+                    f"sleep {minutes * 60 + 2}; exec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --context {shlex.quote(slug)} vnc-control expire",
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
