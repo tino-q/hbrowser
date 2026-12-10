@@ -1084,14 +1084,42 @@ class HelpTests(IsolatedTest):
         self.addCleanup(setattr, cdp, "HELP_POLL_SECONDS", cdp.HELP_POLL_SECONDS)
         cdp.HELP_POLL_SECONDS = 0.01
 
-    def test_a_human_marking_done_releases_the_waiter_and_clears_the_request(self):
+    def test_a_human_marking_done_releases_every_waiter_on_that_request(self):
         cdp.request_help("alpha", self.record(), "enter the 2FA code", 60)
         with (
             mock.patch.object(cdp.time, "sleep", side_effect=lambda s: cdp.mark_help_done("alpha")),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(cdp.wait_for_help("alpha", 60), 0)
-        self.assertIsNone(cdp.pending_help("alpha"))
+            # A second waiter on the same request (a wait-human that joined it) is released too.
+            self.assertEqual(cdp.wait_for_help("alpha", 60), 0)
+        with self.assertRaisesRegex(cdp.HBrowserError, "already answered"):
+            cdp.mark_help_done("alpha")
+
+    def test_a_second_question_is_refused_while_one_is_waiting(self):
+        cdp.request_help("alpha", self.record(), "enter the 2FA code", 60)
+        with self.assertRaisesRegex(cdp.HBrowserError, "already waiting for a person \\(enter the 2FA code\\)"):
+            cdp.request_help("alpha", self.record(), "approve the payment", 60)
+        self.assertEqual(cdp.pending_help("alpha")["reason"], "enter the 2FA code")
+        cdp.mark_help_done("alpha")
+        cdp.request_help("alpha", self.record(), "approve the payment", 60)
+        self.assertEqual(cdp.pending_help("alpha")["reason"], "approve the payment")
+
+    def test_a_waiter_never_withdraws_or_answers_for_a_newer_request(self):
+        cdp.request_help("alpha", self.record(), "enter the 2FA code", 60)
+
+        def replaced(_seconds):
+            cdp.cancel_help("alpha")
+            cdp.request_help("alpha", self.record(), "approve the payment", 60)
+
+        with mock.patch.object(cdp.time, "sleep", side_effect=replaced):
+            with self.assertRaisesRegex(cdp.HBrowserError, "replaced by a newer one"):
+                cdp.wait_for_help("alpha", 60)
+        self.assertEqual(cdp.pending_help("alpha")["reason"], "approve the payment")
+
+    def test_a_request_outlives_the_time_it_takes_to_notify_someone(self):
+        request = cdp.request_help("alpha", self.record(), "enter the 2FA code", 1)
+        self.assertGreaterEqual(request["deadline"] - request["since"], 60)
 
     def test_timeout_exits_nonzero_and_withdraws_the_request(self):
         cdp.request_help("alpha", self.record(), "enter the 2FA code", 1)

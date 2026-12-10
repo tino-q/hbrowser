@@ -1367,7 +1367,8 @@ def stop_sandbox(name: str) -> None:
         save_registry(registry)
     used_marker(slug).unlink(missing_ok=True)
     help_path(slug).unlink(missing_ok=True)
-    (state_dir() / "locks" / f"{slug}.lock").unlink(missing_ok=True)
+    for lock in (f"{slug}.lock", f"{slug}.help.lock"):
+        (state_dir() / "locks" / lock).unlink(missing_ok=True)
 
 
 def list_sandboxes() -> None:
@@ -1410,9 +1411,11 @@ def sandbox_command(args: list[str]) -> None:
 
 
 HELP_POLL_SECONDS = 2
-# Between asking and waiting the caller notifies a person, which takes a moment:
-# the request must not expire before its waiter arrives.
-HELP_NOTIFY_GRACE = 30
+# Between asking and waiting the caller notifies a person, which can take as long
+# as a slow webhook: the request must not expire before its waiter arrives.
+HELP_NOTIFY_GRACE = 120
+# How long an answered request stays readable, for a waiter that arrives late.
+HELP_ANSWER_SECONDS = 60
 
 
 def help_path(slug: str) -> Path:
@@ -1427,15 +1430,26 @@ def pending_help(slug: str) -> dict | None:
 
 
 def request_help(slug: str, record: dict, reason: str, timeout: int) -> dict:
-    request = {
-        "reason": validate_text("reason", reason),
-        "owner": record.get("owner", ""),
-        "since": int(time.time()),
-        "deadline": int(time.time()) + timeout + HELP_NOTIFY_GRACE,
-        "done": False,
-    }
+    reason = validate_text("reason", reason)
     ensure_private_dir(help_path(slug).parent)
-    write_help(slug, request)
+    with file_lock(state_dir() / "locks" / f"{slug}.help.lock", True):
+        current = pending_help(slug)
+        if current and not current.get("done") and current.get("deadline", 0) >= time.time():
+            # One question per context: a second one would replace the reason the
+            # person was given, and their answer would release the wrong waiter.
+            raise HBrowserError(
+                f"'{slug}' is already waiting for a person ({current['reason']}); "
+                f"join that wait with: hbrowser -c {slug} wait-human"
+            )
+        request = {
+            "id": secrets.token_hex(4),
+            "reason": reason,
+            "owner": record.get("owner", ""),
+            "since": int(time.time()),
+            "deadline": int(time.time()) + timeout + HELP_NOTIFY_GRACE,
+            "done": False,
+        }
+        write_help(slug, request)
     return request
 
 
@@ -1453,28 +1467,39 @@ def live_help(slug: str) -> dict:
 
 def wait_for_help(slug: str, timeout: int) -> int:
     """0 if a person marked it as done, 3 if it expired. Never notifies again:
-    that is the caller's job."""
+    that is the caller's job.
+
+    Several processes may wait on one request (a `wait-human` next to the
+    `help-me` it joined), so an answered request is left for the others to
+    read, and a waiter only withdraws the request it was waiting on."""
     request = live_help(slug)
-    request["deadline"] = int(time.time()) + timeout
-    write_help(slug, request)
+    mine = request.get("id")
+    if not request.get("done"):
+        request["deadline"] = int(time.time()) + timeout
+        write_help(slug, request)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         request = pending_help(slug)
         if request is None:
             raise HBrowserError(f"the help request for '{slug}' was cancelled")
+        if request.get("id") != mine:
+            raise HBrowserError(f"the help request for '{slug}' was replaced by a newer one")
         if request.get("done"):
-            help_path(slug).unlink(missing_ok=True)
             print("a human marked it as done")
             return 0
         time.sleep(HELP_POLL_SECONDS)
-    help_path(slug).unlink(missing_ok=True)
+    current = pending_help(slug)
+    if current and current.get("id") == mine:
+        help_path(slug).unlink(missing_ok=True)
     print(f"hbrowser: nobody answered within {timeout} s; the request was withdrawn", file=sys.stderr)
     return 3
 
 
 def mark_help_done(slug: str) -> None:
     request = live_help(slug)
-    request["done"] = True
+    if request.get("done"):
+        raise HBrowserError(f"the help request for '{slug}' was already answered")
+    request.update(done=True, deadline=int(time.time()) + HELP_ANSWER_SECONDS)
     write_help(slug, request)
 
 
