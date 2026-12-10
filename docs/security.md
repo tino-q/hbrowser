@@ -22,8 +22,8 @@
 |---|---|---|
 | Act in any context it can name (`js`, `cookies`, `shot`) | It can use the sessions of every context | Nothing: isolation is between profiles, not between agents. One browser host is one trust domain |
 | `run`, `shell`, `xrun` | Arbitrary commands as the browser-host user | Off unless `allow_shell = true`. This is a guardrail in the client, not a boundary: whoever holds the key can run `ssh` directly. The boundary is the key, a user without sudo and, if you want one, a forced command in `authorized_keys` (not tested with this tool) |
-| `sandbox start` in a loop | Memory exhaustion | `max_chrome`: at the cap, `start` is refused and nothing is closed |
-| `help-me` in a loop, with free text | Noise for a person, and text sent to a third party | One live request per context; the wait is capped without a TTY; the reason is cut to 300 characters and travels as JSON data or an environment variable, never through a shell |
+| `sandbox start` in a loop | Memory exhaustion | `max_chrome`: at the cap, `sandbox start` is refused and nothing is closed. The cap is soft: it comes from the caller's config, and `context create` is not limited by it |
+| `help-me` in a loop, with free text | Noise for a person, and text sent to a third party | One pending question per context: a second one is refused. The wait is capped without a TTY. The reason is cut to 300 characters and travels as JSON data or an environment variable, never through a shell |
 | Navigate to `file://` or local-network URLs | The browser reads what its host can read | Nothing: run the browser host where that is acceptable |
 
 ## SSH
@@ -59,9 +59,11 @@ watching, not against someone with a local shell.
 
 ## Notifications
 
-Whatever goes to the notifier passes through that service. The message
-therefore carries commands to run (`hbrowser done ...`, an `ssh -L` tunnel),
-never a link that grants access. The webhook file must be `0600` or the client
+Whatever goes to the notifier passes through that service: the reason the
+agent wrote, the name of the context and the deadline. The message carries
+two commands to run, `hbrowser done <ctx>` and `hbrowser vnc-info <ctx>`,
+never a link that grants access and never the address, user or key of the
+browser host. `vnc-info` prints the tunnel on the person's own machine. The webhook file must be `0600` or the client
 refuses to read it, and errors name only the host of the URL.
 
 ## The driver's checks

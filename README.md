@@ -11,8 +11,8 @@ over plain SSH and the Chrome DevTools Protocol.
 
 - A **context** is its own persistent Chrome: own profile, own port, optionally
   its own virtual screen. Agents never share cookies by accident.
-- A **sandbox** is a throwaway Chrome with an owner and a purpose. Sandboxes are
-  capped, so a runaway agent cannot eat the machine.
+- A **sandbox** is a throwaway Chrome with an owner and a purpose. New sandboxes
+  are refused once a configurable number of Chromes is running.
 - When an agent reaches a step only a person can do (logging in, a 2FA code,
   approving an action), `help-me` notifies you and blocks until you run
   `hbrowser done`.
@@ -77,15 +77,16 @@ agents -> hbrowser CLI --ssh (key)--> driver.py --CDP ws 127.0.0.1:92xx--> Chrom
                                                          \-> ssh -L tunnel + any VNC client to watch
 ```
 
-Everything goes over SSH. There is no HTTP service and no daemon: each command
-is one SSH call that runs the driver and exits.
+Everything goes over SSH. There is no HTTP service and no daemon: a command is
+one SSH call, or a few, and each runs the driver and exits.
 
 ## Quick start
 
 On the **browser host** (Linux):
 
 ```console
-$ sudo apt install google-chrome-stable python3-websocket openssh-server   # or chromium
+$ # Install Chrome from Google's package, or Chromium (then set chrome_bin, see docs/config.md)
+$ sudo apt install python3-websocket openssh-server
 $ sudo apt install tigervnc-standalone-server tigervnc-common x11-xkb-utils xdotool   # for virtual screens
 $ sudo adduser --disabled-password hbrowser    # a dedicated user without sudo
 ```
@@ -100,13 +101,16 @@ $ mkdir -p ~/.config/hbrowser && cat > ~/.config/hbrowser/client.toml <<'EOF'
 [host]
 address = "browser-host.example"
 EOF
-$ hbrowser doctor      # every line OK, or the exact command that is missing
 $ hbrowser provision   # copies the driver
+$ hbrowser doctor      # checks both machines and names the command for whatever is missing
 $ hbrowser context create demo --virtual-screen
 $ TAB=$(hbrowser -c demo open https://example.com | cut -d' ' -f1)
 $ hbrowser -c demo js 'document.title' "$TAB"
 "Example Domain"
 ```
+
+`doctor` warns until a notifier is configured: with the default,
+`kind = "none"`, `help-me` waits without telling anyone.
 
 To try it on a single machine, set `transport = "local"` under `[host]`: the
 driver then runs as a local subprocess and no SSH is involved.
@@ -130,7 +134,7 @@ driver then runs as a local subprocess and no SSH is involved.
 | `[-c ctx] up [--force]`, `stop`, `status` | Lifecycle of one context |
 | `[-c ctx] open <url>` | New tab; prints `<target-id> <url>` |
 | `[-c ctx] targets` | One tab per line: `<target-id>  <title>  <url>` |
-| `[-c ctx] nav\|js\|click\|type\|key ... <target>` | Act on one tab |
+| `[-c ctx] nav\|js\|click\|type\|key ... <target>` | Act on one tab. `key` takes a letter, a digit or a name such as `Enter`, `Tab`, `Escape`, `ArrowDown`, `PageDown` |
 | `[-c ctx] cookies <url> [target]`, `shot [file] <target>` | Read cookies; save a PNG locally |
 | `-c ctx help-me '<reason>' [--timeout 15m]` | Ask for a person and wait |
 | `done <ctx>`, `vnc-info <ctx>` | The person's side of a handoff |
@@ -143,9 +147,11 @@ The output of `open` and `targets` is a stable contract: scripts can parse it.
 ## Reading and input
 
 Read the DOM first (`js`), and take a screenshot only when the DOM is not
-enough. `click` and `type` send real browser input events through CDP: the
-pointer moves to the element before pressing, and text arrives as key presses.
+enough. `click` and `type` send real browser input events through CDP. `click`
+scrolls the element into view, moves the pointer to it and then presses; it
+fails if the element has no visible box. Text arrives as key presses, and
 `type` fails if no editable element has focus, instead of typing into nothing.
+`nav` fails if the page cannot be loaded.
 
 ## Human handoff
 
@@ -156,10 +162,12 @@ $ hbrowser -c "$SBX" help-me 'enter the 2FA code' --timeout 10m
 `help-me` records the request on the browser host, calls the notifier and
 blocks. It exits `0` when someone runs `hbrowser done <ctx>` and `3` when the
 time is up. If the notifier fails, the request is withdrawn and the command
-fails right away: nothing waits for a message nobody received.
+fails right away: nothing waits for a message nobody received. A context holds
+one question at a time: a second `help-me` is refused while the first waits.
 
 The notification carries the reason, the deadline, the command that ends the
-wait and the command that shows the screen. Two notifiers are built in:
+wait and the command that prints how to watch the screen. It does not carry
+the address of the browser host. Two notifiers are built in:
 
 ```toml
 [notifier]
@@ -176,6 +184,9 @@ kind = "command"         # runs without a shell; the text arrives in HBROWSER_TI
 [notifier.command]
 argv = ["notify-send", "hbrowser"]
 ```
+
+The `json` body is hbrowser's own shape. Chat services expect theirs, so point
+it at a small relay, or use the `command` notifier with the service's CLI.
 
 To watch the screen, run `hbrowser vnc-info <ctx>`: it prints an `ssh -L`
 tunnel command, and any VNC client connected to that local port shows the
@@ -212,9 +223,11 @@ that matter. The short version:
 - **Virtual screens listen on loopback without authentication.** Any local user
   of the browser host can watch and control them. Keep one trusted user there;
   `hbrowser doctor` warns otherwise.
-- **Notifications leave your machine.** The reason an agent writes travels
-  through the notifier's service. It is cut to 300 characters and sent as data,
-  never through a shell.
+- **Notifications leave your machine.** The reason an agent writes, and the
+  name of the context, travel through the notifier's service. The reason is cut
+  to 300 characters and sent as data, never through a shell.
+- **The cap is soft.** `max_chrome` stops new sandboxes; it does not limit
+  `context create`, and it is the caller's config that sets it.
 - A browser can reach whatever its host can reach, including `file://` URLs and
   the local network.
 - The browser host must be Linux.
@@ -235,7 +248,7 @@ $ python -m pytest -q
 The suite needs no browser. `tests/fake_cdp.py` is a small stand-in for
 Chrome's debugging endpoint (HTTP plus WebSocket), started through
 `tests/fake-chrome` so the driver finds the process it expects. The CLI tests
-run every tab command, the lifecycle and the handoff against it with
+run the tab commands, the lifecycle and the handoff against it with
 `transport = "local"`. `demo/run_demo.sh` runs the same flow against a real
 Chrome.
 

@@ -6,16 +6,20 @@
 one shell command and runs it on the browser host over SSH. `driver.py` runs on
 the browser host for the length of one command: it reads and writes the
 registry, starts or stops Chrome and Xvnc, and speaks CDP to Chrome over
-loopback. Nothing stays running between commands except the browsers.
+loopback. Between commands nothing of hbrowser stays running: only the
+browsers, their virtual screens and, while `vnc-control` is on, the timer that
+turns it off.
 
 The driver is a single file on purpose. The client copies it to a machine
 where the package is not installed and which may only have Python 3.10. So it
 imports the standard library and `websocket-client`, reads no config file, and
 gets every setting as an environment variable in front of the command.
 Provisioning sends the file over stdin, runs `protocol-version` on the copy,
-and only then moves it into place. The client compares that protocol number
-before commands that depend on new driver behavior and provisions again when
-it differs.
+and only then moves it into place. Before lifecycle, input and handoff
+commands the client asks the browser host for its protocol number and
+provisions again when it differs from its own. The most frequent tab commands (`open`,
+`targets`, `nav`, `js`, `cookies`, `title`, `close`) skip that round trip, so a new browser host
+needs one `hbrowser provision`.
 
 ## The registry
 
@@ -66,12 +70,21 @@ root and no longer locked.
 
 ## Handoff
 
-`help-request` writes `help/<context>.json` with the reason and a deadline.
-`help-wait` polls that file until `done` is set, the file disappears, or the
-time is up. `help-done` sets the flag. Writes are atomic, and an expired file
-is deleted by whoever reads it next, so a `done` from yesterday cannot release
-a wait from today. The client sits between request and wait: it sends the
-notification, and withdraws the request if sending fails.
+`help-request` writes `help/<context>.json` with an id, the reason and a
+deadline, and refuses if a question is already pending there. `help-wait`
+polls that file until `done` is set, the file disappears, or the time is up.
+`help-done` sets the flag. Writes are atomic, and an expired file is deleted
+by whoever reads it next, so a `done` from yesterday cannot release a wait
+from today.
+
+Several processes can wait on one request, for example a `wait-human` that
+joined a `help-me`. So an answered request stays readable for a minute
+instead of being deleted by the first reader, and a waiter that times out
+withdraws only the request whose id it was waiting on.
+
+The client sits between request and wait: it sends the notification, and
+withdraws the request if sending fails. The request allows two minutes for
+that before its waiter has to arrive.
 
 ## Tabs
 
@@ -81,8 +94,9 @@ only tab is `about:blank`.
 
 ## Input
 
-`click` resolves the element's center with JavaScript and then sends pointer
-events through `Input.dispatchMouseEvent`: move, press, release. `type` checks
+`click` scrolls the element into view, resolves its center with JavaScript and
+sends pointer events through `Input.dispatchMouseEvent`: move, press, release.
+An element with an empty box is refused. `type` checks
 that an editable element has focus, following shadow roots and same-origin
 frames, and sends each character as a key press. A fixed pause separates
 events so pages observe them as distinct.

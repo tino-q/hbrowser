@@ -8,7 +8,8 @@ Version 0.1.0. This page lists what has actually been run, not what should work.
 |---|---|
 | The test suite, without a browser | Python 3.12 on Ubuntu 24.04; CI runs it on 3.11, 3.12 and 3.13, and the driver tests on 3.10 |
 | `demo/run_demo.sh` against a real browser: a context on a virtual screen, a sandbox, `help-me`, `done`, cleanup | Chrome 149, Python 3.12, TigerVNC 1.13, an Ubuntu 24.04 based desktop, local transport |
-| `click`, `type`, `key`, `shot`, `cookies`, `nav` and `status` against a real page | Same machine |
+| `click` (including an element below the fold and a hidden one), `type`, `key`, `shot`, `cookies`, `nav` (including a page that does not resolve), `close` and `status` against real pages | Same machine |
+| Two waiters released by one `done`, and a second question refused | Same machine |
 | Chrome accepting the driver's connection without `--remote-allow-origins` | Chrome 149 |
 
 The driver's logic (registry, locks, identity checks, sandboxes, screens,
