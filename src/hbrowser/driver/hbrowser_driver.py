@@ -631,7 +631,21 @@ def xvnc_view_only_args() -> list[str]:
     ]
 
 
+VIRTUAL_SCREEN_TOOLS = ("Xvnc", "setxkbmap")
+
+
+def require_virtual_screen_tools() -> None:
+    """Fail before anything is written, not halfway through a start."""
+    missing = [tool for tool in VIRTUAL_SCREEN_TOOLS if shutil.which(tool) is None]
+    if missing:
+        raise HBrowserError(
+            f"virtual screens need {' and '.join(missing)} on the browser host; "
+            "install: sudo apt install tigervnc-standalone-server x11-xkb-utils"
+        )
+
+
 def ensure_xvnc(number: int, view_only: bool = False) -> None:
+    require_virtual_screen_tools()
     state, pid = xvnc_state(number)
     if state == "owned":
         # An Xvnc left over from before (Chrome died, the mode changed) may not
@@ -792,6 +806,10 @@ def start_instance(record: dict) -> None:
         subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True
         )
+    except FileNotFoundError:
+        raise HBrowserError(
+            f"{command[0]} is not installed on the browser host; install Chrome or set chrome_bin"
+        ) from None
     finally:
         log.close()
 
@@ -839,6 +857,12 @@ def create_context(name: str, virtual_screen: bool = False) -> dict:
                 }
             if virtual_screen and not record.get("display"):
                 # A host without a physical screen has no :0 for the first start.
+                require_virtual_screen_tools()
+                if existing and context_state(record) != "down":
+                    raise HBrowserError(
+                        f"context '{slug}' is running on the physical screen; stop it first, "
+                        f"then: hbrowser context set-display {slug}"
+                    )
                 number = allocate_display(registry)
                 record.update({"display": f":{number}", "vnc_port": 5900 + number})
             ensure_private_dir(Path(record["data_dir"]))
@@ -865,6 +889,8 @@ def assign_display(name: str, view_only: bool = False, off: bool = False, full: 
                 )
             if state != "down":
                 raise HBrowserError(f"context '{slug}' is running; stop it first: hbrowser -c {slug} stop")
+            if not off:
+                require_virtual_screen_tools()
             # Chrome is down but its Xvnc may still be up: it would be reused with
             # the old mode, and with --off it would be orphaned for good.
             if display_number(record) is not None:
@@ -1248,6 +1274,7 @@ def new_sandbox_id(registry: dict) -> str:
 
 def start_sandbox(owner: str, purpose: str) -> str:
     owner, purpose = validate_text("owner", owner), validate_text("purpose", purpose)
+    require_virtual_screen_tools()
     contexts = running_contexts()
     with registry_lock(True):
         registry = load_registry()

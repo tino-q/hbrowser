@@ -80,3 +80,13 @@ def test_the_endpoint_refuses_a_websocket_that_carries_an_origin(browser):
     with pytest.raises(WebSocketBadStatusException):
         create_connection(url, timeout=5)
     create_connection(url, timeout=5, suppress_origin=True).close()
+
+
+def test_a_missing_browser_is_reported_in_one_line(installation):
+    installation.write_config(chrome_bin="no-such-browser")
+    result = installation.run("context", "create", "work")
+    assert result.returncode == 1
+    assert (
+        result.stderr
+        == "hbrowser: no-such-browser is not installed on the browser host; install Chrome or set chrome_bin\n"
+    )

@@ -29,7 +29,13 @@ class Installation:
         self.env.pop("HBROWSER_PORT", None)
         self.write_config()
 
-    def write_config(self, extra: str = "", allow_shell: bool = False, help_max_unattended: str = "15m") -> None:
+    def write_config(
+        self,
+        extra: str = "",
+        allow_shell: bool = False,
+        help_max_unattended: str = "15m",
+        chrome_bin: str | None = None,
+    ) -> None:
         self.config.write_text(
             f"""
 [host]
@@ -40,7 +46,7 @@ allow_shell = {str(allow_shell).lower()}
 help_max_unattended = "{help_max_unattended}"
 
 [browser_host]
-chrome_bin = "{TESTS / "fake-chrome"}"
+chrome_bin = "{chrome_bin or TESTS / "fake-chrome"}"
 input_pause_ms = 0
 {extra}
 """,

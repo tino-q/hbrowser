@@ -40,6 +40,10 @@ class IsolatedTest(unittest.TestCase):
             clear=False,
         )
         self.env.start()
+        # The machine that runs the tests has no Xvnc; the driver only asks whether it is installed.
+        installed = mock.patch.object(cdp.shutil, "which", return_value="/usr/bin/tool")
+        installed.start()
+        self.addCleanup(installed.stop)
         os.environ.pop("HBROWSER_PORT", None)
         os.environ.pop("HBROWSER_CONTEXT", None)
 
@@ -619,6 +623,30 @@ class DisplayTests(IsolatedTest):
         self.assertEqual(start.call_args_list[0].args[0]["display"], ":10")
         self.assertEqual(again["display"], ":10")
         self.assertNotIn("display", plain)
+
+    def test_a_running_context_is_not_given_a_screen_it_is_not_on(self):
+        with mock.patch.object(cdp, "start_instance"):
+            cdp.create_context("alpha")
+        with mock.patch.object(cdp, "context_state", return_value="up"), mock.patch.object(cdp, "start_instance"):
+            with self.assertRaisesRegex(cdp.HBrowserError, "stop it first"):
+                cdp.create_context("alpha", virtual_screen=True)
+        self.assertNotIn("display", cdp.load_registry()["contexts"]["alpha"])
+
+    def test_without_xvnc_nothing_is_created_or_changed(self):
+        cdp.save_registry({"version": 1, "contexts": {"beta": self.record("beta", port=9228)}})
+        before = cdp.load_registry()
+        with (
+            mock.patch.object(cdp.shutil, "which", return_value=None),
+            mock.patch.object(cdp, "context_state", return_value="down"),
+        ):
+            for attempt in (
+                lambda: cdp.create_context("alpha", virtual_screen=True),
+                lambda: cdp.assign_display("beta"),
+                lambda: cdp.start_sandbox("me", "why"),
+            ):
+                with self.assertRaisesRegex(cdp.HBrowserError, "virtual screens need Xvnc and setxkbmap"):
+                    attempt()
+        self.assertEqual(cdp.load_registry(), before)
 
     def test_changing_the_display_takes_down_a_leftover_xvnc(self):
         cdp.save_registry(
