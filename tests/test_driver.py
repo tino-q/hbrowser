@@ -1294,7 +1294,7 @@ class InputTests(IsolatedTest):
         return [(method, params) for method, params in connection.calls if method.startswith("Input.")]
 
     def test_click_moves_the_mouse_to_the_element_before_pressing(self):
-        events = self.run_action("click", ["#ok", "A"], point={"x": 10, "y": 20})
+        events = self.run_action("click", ["#ok", "A"], point={"x": 10, "y": 20, "width": 80, "height": 24})
         self.assertEqual([p["type"] for _, p in events], ["mouseMoved", "mousePressed", "mouseReleased"])
         self.assertTrue(all((p["x"], p["y"]) == (10, 20) for _, p in events))
 

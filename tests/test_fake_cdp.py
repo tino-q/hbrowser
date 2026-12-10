@@ -54,6 +54,44 @@ def test_click_and_type_arrive_as_input_events(browser):
     assert missing.returncode == 1 and "selector not found" in missing.stderr
 
 
+def test_a_click_that_cannot_land_or_a_page_that_does_not_load_is_a_failure(browser):
+    tab = open_tab(browser)
+    hidden = browser.run("-c", "work", "click", "#hidden", tab)
+    assert hidden.returncode == 1 and "no visible box" in hidden.stderr
+    assert json.loads(browser.ok("-c", "work", "js", "window.__inputs", tab)) == []
+    unreachable = browser.run("-c", "work", "nav", "https://nowhere.invalid/", tab)
+    assert unreachable.returncode == 1
+    assert "navigation to https://nowhere.invalid/ failed: net::ERR_NAME_NOT_RESOLVED" in unreachable.stderr
+
+
+def test_close_removes_the_tab_and_rejects_an_id_that_is_not_one(browser):
+    tab = open_tab(browser)
+    assert browser.ok("-c", "work", "close", tab) == f"closed {tab}\n"
+    assert tab not in browser.ok("-c", "work", "targets")
+    for bogus in ("NOPE", "a b", "../version"):
+        result = browser.run("-c", "work", "close", bogus)
+        assert result.returncode == 1 and "not found" in result.stderr, bogus
+
+
+def test_arguments_that_look_like_the_context_flag_are_passed_through(browser):
+    assert browser.ok("-c", "work", "open", "-cx").split()[1] == "-cx"
+
+
+def test_keys_are_sent_with_their_codes_and_unknown_names_are_refused(browser):
+    tab = open_tab(browser)
+    browser.ok("-c", "work", "key", "ArrowDown", tab)
+    browser.ok("-c", "work", "key", "a", tab)
+    downs = [
+        e for e in json.loads(browser.ok("-c", "work", "js", "window.__inputs", tab)) if e["type"].endswith("Down")
+    ]
+    assert [(e["key"], e["code"], e["windowsVirtualKeyCode"]) for e in downs] == [
+        ("ArrowDown", "ArrowDown", 40),
+        ("a", "KeyA", 65),
+    ]
+    unknown = browser.run("-c", "work", "key", "Hyper", tab)
+    assert unknown.returncode == 1 and "unknown key 'Hyper'" in unknown.stderr
+
+
 def test_shot_brings_the_png_to_the_local_path_and_leaves_nothing_behind(browser, tmp_path):
     tab = open_tab(browser)
     output = tmp_path / "page.png"

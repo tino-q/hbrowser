@@ -63,7 +63,15 @@ def evaluate(page: dict, expression: str):
     if expression == "window.__inputs":
         return page["inputs"]
     if "getBoundingClientRect" in expression:
-        return None if "#missing" in expression else {"x": 10, "y": 20}
+        if "#missing" in expression:
+            return None
+        hidden = "#hidden" in expression
+        return {
+            "x": 0 if hidden else 10,
+            "y": 0 if hidden else 20,
+            "width": 0 if hidden else 80,
+            "height": 0 if hidden else 24,
+        }
     if "activeElement" in expression:
         return True
     return expression
@@ -72,6 +80,8 @@ def evaluate(page: dict, expression: str):
 def answer(browser: Browser, page: dict | None, method: str, params: dict) -> tuple[dict, list[dict]]:
     """Return (result, events to push after the reply)."""
     if method == "Page.navigate":
+        if ".invalid" in params["url"]:
+            return {"frameId": page["id"], "errorText": "net::ERR_NAME_NOT_RESOLVED"}, []
         page.update(url=params["url"], title=title_of(params["url"]))
         return {"frameId": page["id"]}, [{"method": "Page.loadEventFired", "params": {"timestamp": 0}}]
     if method == "Runtime.evaluate":
@@ -144,7 +154,9 @@ class Handler(socketserver.StreamRequestHandler):
         elif path.startswith("/json/new?"):
             body = browser.describe(browser.new_page(urllib.parse.unquote(path.split("?", 1)[1])))
         elif path.startswith("/json/close/"):
-            browser.pages.pop(path.rsplit("/", 1)[1], None)
+            if browser.pages.pop(urllib.parse.unquote(path.rsplit("/", 1)[1]), None) is None:
+                self.reply("404 Not Found", b"No such target id", "text/plain")
+                return
             self.reply("200 OK", b"Target is closing", "text/plain")
             return
         else:

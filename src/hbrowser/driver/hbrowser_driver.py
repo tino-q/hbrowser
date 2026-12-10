@@ -451,7 +451,26 @@ KEYS = {
     "Enter": ("Enter", "Enter", 13, "\r"),
     "Tab": ("Tab", "Tab", 9, ""),
     "Backspace": ("Backspace", "Backspace", 8, ""),
+    "Delete": ("Delete", "Delete", 46, ""),
+    "ArrowUp": ("ArrowUp", "ArrowUp", 38, ""),
+    "ArrowDown": ("ArrowDown", "ArrowDown", 40, ""),
+    "Home": ("Home", "Home", 36, ""),
+    "End": ("End", "End", 35, ""),
+    "PageUp": ("PageUp", "PageUp", 33, ""),
+    "PageDown": ("PageDown", "PageDown", 34, ""),
 }
+
+
+def key_spec(name: str) -> tuple[str, str, int, str]:
+    if name in KEYS:
+        return KEYS[name]
+    if len(name) == 1 and name.isascii() and name.isalnum():
+        return name, ("Digit" if name.isdigit() else "Key") + name.upper(), ord(name.upper()), name
+    if len(name) == 1:
+        return name, "", 0, name
+    raise HBrowserError(f"unknown key '{name}'; named keys: {', '.join(sorted(k for k in KEYS if len(k) > 1))}")
+
+
 # Follows open shadow roots and same-origin iframes. A cross-origin iframe can't be
 # inspected from here, so it counts as editable (embedded payment/login forms).
 FOCUSED_EDITABLE = """(()=>{let e=document.activeElement;
@@ -1054,7 +1073,10 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
         print(result.get("id"), result.get("url"))
         return
     if action == "close":
-        http(port, f"/json/close/{args[0]}")
+        try:
+            http(port, "/json/close/" + urllib.parse.quote(args[0], safe=""))
+        except urllib.error.HTTPError:
+            raise HBrowserError(f"target {args[0]} not found in the selected context") from None
         print("closed", args[0])
         return
     if action == "title":
@@ -1098,7 +1120,10 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
         if action == "nav":
             url = arg_or_stdin(args[0]).strip()
             connection.cmd("Page.enable")
-            connection.cmd("Page.navigate", url=url)
+            failure = connection.cmd("Page.navigate", url=url).get("errorText")
+            if failure:
+                # Chrome reports an unreachable page as a result, not as a protocol error.
+                raise HBrowserError(f"navigation to {url} failed: {failure}")
             try:
                 connection.wait_event("Page.loadEventFired")
             except Exception:
@@ -1117,11 +1142,15 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             expression = (
                 "(()=>{const e=document.querySelector("
                 + json.dumps(selector)
-                + ");if(!e)return null;const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()"
+                + ');if(!e)return null;e.scrollIntoView({block:"center",inline:"center",behavior:"instant"});'
+                "const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,width:r.width,height:r.height}})()"
             )
             rect = connection.cmd("Runtime.evaluate", returnByValue=True, expression=expression)["result"].get("value")
             if not rect:
                 raise HBrowserError("selector not found: " + selector)
+            if not (rect["width"] and rect["height"]):
+                # A hidden element has an empty box at 0,0: clicking there hits something else.
+                raise HBrowserError("element has no visible box, so there is nowhere to click: " + selector)
             # Real order: the pointer arrives (hover), then press and release.
             connection.cmd("Input.dispatchMouseEvent", type="mouseMoved", x=rect["x"], y=rect["y"])
             for event in ("mousePressed", "mouseReleased"):
@@ -1132,7 +1161,7 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             print(f"clicked {selector} @ {round(rect['x'])},{round(rect['y'])}")
         elif action == "key":
             name = args[0]
-            press_key(connection, *KEYS.get(name, (name, name, 0, name if len(name) == 1 else "")))
+            press_key(connection, *key_spec(name))
             print("key:", name)
         elif action == "type":
             text = arg_or_stdin(args[0]).replace("\r\n", "\n").replace("\r", "\n")
@@ -1164,12 +1193,15 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
 
 
 def parse_args(argv: list[str]):
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("-c", "--context", dest="context_name")
-    known, remaining = parser.parse_known_args(argv)
-    if not remaining:
+    # Only a leading selector counts: a later argument that starts with -c is data.
+    context_name = None
+    if argv[:1] in (["-c"], ["--context"]):
+        if len(argv) < 2:
+            raise HBrowserError("missing context name")
+        context_name, argv = argv[1], argv[2:]
+    if not argv:
         raise HBrowserError("missing command")
-    return known.context_name, remaining[0], remaining[1:]
+    return context_name, argv[0], argv[1:]
 
 
 def require_args(args: list[str], minimum: int, usage: str) -> None:
