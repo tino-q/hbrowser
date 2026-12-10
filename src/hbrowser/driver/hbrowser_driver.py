@@ -485,7 +485,9 @@ def arg_or_stdin(value: str) -> str:
 
 class CDP:
     def __init__(self, ws_url: str):
-        self.ws = create_connection(ws_url, timeout=TIMEOUT, max_size=None)
+        # No Origin header: Chrome then accepts the socket without
+        # --remote-allow-origins, so a web page cannot open one itself.
+        self.ws = create_connection(ws_url, timeout=TIMEOUT, max_size=None, suppress_origin=True)
         self.i = 0
 
     def cmd(self, method: str, **params):
@@ -774,7 +776,6 @@ def start_instance(record: dict) -> None:
     command = [
         os.environ.get("HBROWSER_CHROME_BIN", "google-chrome-stable"),
         f"--remote-debugging-port={port}",
-        "--remote-allow-origins=*",
         f"--user-data-dir={record['data_dir']}",
         "--no-first-run",
         "--no-default-browser-check",

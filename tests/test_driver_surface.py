@@ -19,6 +19,28 @@ def load_driver(environ: dict):
     return module
 
 
+class OriginTests(unittest.TestCase):
+    def test_chrome_is_never_started_accepting_any_origin(self):
+        driver = load_driver({})
+        record = {"port": 9223, "data_dir": "/nonexistent/profile", "display_name": "a", "active": True}
+        with mock.patch.object(driver, "inspect_process", return_value=("down", None, [])), \
+             mock.patch.object(driver, "profile_lock_state", return_value="free"), \
+             mock.patch.object(driver, "ensure_private_dir"), \
+             mock.patch.object(driver.Path, "open", mock.mock_open()), \
+             mock.patch.object(driver.subprocess, "Popen") as popen, \
+             mock.patch.object(driver, "wait_for", return_value=True):  # fmt: skip
+            driver.start_instance(record)
+        command = popen.call_args.args[0]
+        self.assertIn("--remote-debugging-port=9223", command)
+        self.assertEqual([flag for flag in command if flag.startswith("--remote-allow-origins")], [])
+
+    def test_the_driver_connects_without_an_origin_header(self):
+        driver = load_driver({})
+        with mock.patch.object(driver, "create_connection") as connect:
+            driver.CDP("ws://127.0.0.1:9223/devtools/page/A")
+        self.assertIs(connect.call_args.kwargs["suppress_origin"], True)
+
+
 class EnvironmentTests(unittest.TestCase):
     def test_settings_arrive_as_environment_variables(self):
         driver = load_driver({
