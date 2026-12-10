@@ -21,7 +21,7 @@ def load_driver(environ: dict):
 
 class OriginTests(unittest.TestCase):
     def test_chrome_is_never_started_accepting_any_origin(self):
-        driver = load_driver({})
+        driver = load_driver({"HBROWSER_CHROME_FLAGS": '["--lang=de"]'})
         record = {"port": 9223, "data_dir": "/nonexistent/profile", "display_name": "a", "active": True}
         with mock.patch.object(driver, "inspect_process", return_value=("down", None, [])), \
              mock.patch.object(driver, "profile_lock_state", return_value="free"), \
@@ -32,6 +32,7 @@ class OriginTests(unittest.TestCase):
             driver.start_instance(record)
         command = popen.call_args.args[0]
         self.assertIn("--remote-debugging-port=9223", command)
+        self.assertIn("--lang=de", command)
         self.assertEqual([flag for flag in command if flag.startswith("--remote-allow-origins")], [])
 
     def test_the_driver_connects_without_an_origin_header(self):

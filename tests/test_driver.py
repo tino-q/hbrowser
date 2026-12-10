@@ -91,7 +91,7 @@ class NameAndSelectionTests(IsolatedTest):
         self.assertEqual(cdp.select_context(None, {"HBROWSER_CONTEXT": "ALPHA"}), ("alpha", True))
         self.assertEqual(cdp.select_context("Other", {"HBROWSER_CONTEXT": "alpha"}), ("other", True))
 
-    def test_default_is_exact_legacy_profile(self):
+    def test_default_uses_the_configured_profile_directory(self):
         self.assertEqual(cdp.default_context()["port"], 9222)
         self.assertEqual(cdp.default_context()["data_dir"], "/srv/hbrowser/default-profile")
 
@@ -734,6 +734,7 @@ class DisplayTests(IsolatedTest):
             mock.patch.object(
                 cdp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="1\n", stderr="")
             ) as run,
+            mock.patch.object(cdp.subprocess, "Popen"),
         ):
             self.assertEqual(cdp.vnc_control(record, "alpha", "on"), "on")
         sets = [c.args[0] for c in run.call_args_list if "-set" in c.args[0]]
@@ -804,7 +805,10 @@ class DisplayTests(IsolatedTest):
         ):
             cdp.ensure_xvnc(10)
         self.assertEqual(popen.call_args.args[0][:2], ["Xvnc", ":10"])
-        self.assertIn("-localhost", popen.call_args.args[0])
+        command = popen.call_args.args[0]
+        # Loopback VNC only, and no X11 over TCP: the screen is reachable through SSH or not at all.
+        self.assertIn("-localhost", command)
+        self.assertEqual(command[command.index("-nolisten") + 1], "tcp")
         # A viewer must not shrink the screen: Chrome would not follow and would be cut off.
         self.assertIn("-AcceptSetDesktopSize=0", popen.call_args.args[0])
         self.assertEqual(keymap.call_args.args[0], ["setxkbmap", "-display", ":10", "us"])
