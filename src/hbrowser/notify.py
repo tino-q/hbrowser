@@ -73,14 +73,20 @@ def webhook_url(notifier: Notifier, environ: dict[str, str]) -> str:
 
 
 def send_json(url: str, message: HelpMessage) -> None:
-    host = urllib.parse.urlsplit(url).hostname or "the webhook host"
+    # The URL is a credential: errors name only its host, and never echo it.
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise NotifyError("the webhook URL is not a valid URL") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise NotifyError("the webhook URL must be an http(s) URL")
+    host = parts.hostname
     request = urllib.request.Request(
         url, data=json.dumps(asdict(message)).encode(), headers={"Content-Type": "application/json"}, method="POST"
     )
     try:
         urllib.request.urlopen(request, timeout=15).close()
     except urllib.error.HTTPError as exc:
-        # The URL is a credential: name only the host.
         raise NotifyError(f"{host} answered HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)

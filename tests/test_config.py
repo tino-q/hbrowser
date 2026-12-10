@@ -42,6 +42,9 @@ argv = ["notify-send", "hbrowser"]
         ('[host]\ntransport = "local"\n[notifier]\nkind = "json"\n', "exactly one of url_file or url_env"),
         ('[host]\ntransport = "local"\n[notifier]\nkind = "command"\n', "argv cannot be empty"),
         ('[host]\ntransport = "local"\n[extra]\n', r"unknown section\(s\)"),
+        ('[host]\ntransport = "local"\n[browser_host]\ngeometry = "wide"\n', "geometry must look like"),
+        ('[host]\ntransport = "local"\n[browser_host]\nmax_chrome = 0\n', "max_chrome must be at least 1"),
+        ('[host]\ntransport = "local"\n[browser_host]\ninput_pause_ms = -1\n', "input_pause_ms cannot be negative"),
     ],
 )
 def test_a_wrong_file_is_rejected_with_the_reason(tmp_path, text, message):

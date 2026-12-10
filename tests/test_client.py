@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from hbrowser import cli
-from hbrowser.client import Client, packaged_protocol, ssh_argv
+from hbrowser.client import Client, ClientError, packaged_protocol, ssh_argv
 from hbrowser.config import BrowserHost, Config, Host
 from hbrowser.config import Client as ClientSettings
 
@@ -81,7 +81,8 @@ def test_provision_sends_the_driver_over_stdin_and_swaps_it_in_only_if_it_runs(r
     assert argv[0] == "ssh" and len(recorder.calls) == 1
     assert "PROTOCOL_VERSION = " in kwargs["input"].decode()
     assert 'cat > "$HOME"/.local/share/hbrowser/driver.py.' in command
-    assert command.index("protocol-version") < command.index("mv ")
+    assert "protocol-version >/dev/null && mv " in command
+    assert command.endswith("|| { rm -f " + command.split("cat > ")[1].split(" ")[0] + "; exit 1; }")
 
 
 def test_the_driver_is_provisioned_only_when_the_protocol_differs(monkeypatch):
@@ -90,6 +91,14 @@ def test_the_driver_is_provisioned_only_when_the_protocol_differs(monkeypatch):
         monkeypatch.setattr(subprocess, "run", recorder)
         Client(Config(host=SSH_HOST), "default", False, environ={}).ensure_driver()
         assert len(recorder.calls) == expected_calls
+
+
+def test_an_ssh_failure_is_reported_as_such_instead_of_provisioning(monkeypatch):
+    recorder = Recorder(returncode=255)
+    monkeypatch.setattr(subprocess, "run", recorder)
+    with pytest.raises(ClientError, match="could not reach hbrowser@192.0.2.10 over SSH"):
+        Client(Config(host=SSH_HOST), "default", False, environ={}).ensure_driver()
+    assert len(recorder.calls) == 1
 
 
 def test_the_local_transport_runs_the_packaged_driver_without_ssh(recorder):
@@ -131,6 +140,11 @@ def test_host_commands_and_sandbox_reject_a_context_flag(installation):
         result = installation.run("-c", "work", *command)
         assert result.returncode == 2, command
         assert "-c" in result.stderr or "usage" in result.stderr
+
+
+def test_an_exported_sandbox_context_does_not_get_in_the_way_of_sandbox_commands(installation):
+    installation.env["HBROWSER_CONTEXT"] = "sbx-abcd1234"
+    assert installation.ok("sandbox", "list") == ""
 
 
 def test_shell_commands_are_refused_unless_enabled(installation):

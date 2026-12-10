@@ -92,10 +92,11 @@ def help_me(client: Client, args: list[str]) -> int:
     client.driver_output("help-request", "-", str(seconds), stdin=reason)
     deadline = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + seconds))
     try:
-        notify.send(
-            client.config.notifier, notify.help_message(client.context, reason, deadline, client.view_command())
-        )
-    except (notify.NotifyError, ClientError) as exc:
+        # The message names a command, not the tunnel itself: the host, user and key
+        # path of the browser host have no business in a third party's chat log.
+        view_command = f"hbrowser vnc-info {client.context}"
+        notify.send(client.config.notifier, notify.help_message(client.context, reason, deadline, view_command))
+    except notify.NotifyError as exc:
         client.driver("help-cancel", capture=True)
         raise ClientError(f"could not notify anyone ({exc}); nothing is waiting") from exc
     return client.driver("help-wait", str(seconds)).returncode

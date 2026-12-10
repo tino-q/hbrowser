@@ -74,6 +74,13 @@ def test_a_failing_webhook_is_reported_without_its_url(webhook):
         assert "s3cr3t" not in str(error.value) and "127.0.0.1" in str(error.value)
 
 
+def test_a_url_that_is_not_http_is_refused_without_echoing_it():
+    for bad in ("file:///etc/hostname", "http://[bad/s3cr3t-path", "s3cr3t-path"):
+        with pytest.raises(notify.NotifyError) as error:
+            notify.send(Notifier(kind="json", url_env="HOOK"), message(), environ={"HOOK": bad})
+        assert "s3cr3t" not in str(error.value) and "hostname" not in str(error.value)
+
+
 def test_command_runs_without_a_shell_and_gets_the_text_as_environment(tmp_path):
     output = tmp_path / "seen.json"
     script = "import json, os, sys; json.dump({'argv': sys.argv[1:], 'body': os.environ['HBROWSER_BODY'], 'done': os.environ['HBROWSER_DONE_COMMAND']}, open(sys.argv[1], 'w'))"

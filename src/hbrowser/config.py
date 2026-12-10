@@ -11,6 +11,7 @@ import tomllib
 
 DEFAULT_PATH = "~/.config/hbrowser/client.toml"
 DURATION_RE = re.compile(r"^([0-9]+)([smh])$")
+GEOMETRY_RE = re.compile(r"^[1-9][0-9]*x[1-9][0-9]*$")
 SECONDS_PER_UNIT = {"s": 1, "m": 60, "h": 3600}
 
 
@@ -101,6 +102,16 @@ def validate(config: Config) -> None:
     if host.host_key_policy not in ("yes", "accept-new"):
         raise ConfigError(f'[host] host_key_policy must be "yes" or "accept-new", got "{host.host_key_policy}"')
     parse_duration(config.client.help_max_unattended)
+    # The driver parses these on every call, so a bad value would break every command.
+    browser_host = config.browser_host
+    if not GEOMETRY_RE.fullmatch(browser_host.geometry):
+        raise ConfigError(f'[browser_host] geometry must look like "1920x1200", got "{browser_host.geometry}"')
+    if browser_host.max_chrome < 1:
+        raise ConfigError("[browser_host] max_chrome must be at least 1")
+    if browser_host.input_pause_ms < 0:
+        raise ConfigError("[browser_host] input_pause_ms cannot be negative")
+    if config.client.cdp_timeout < 1:
+        raise ConfigError("[client] cdp_timeout must be at least 1")
     if notifier.kind not in ("json", "command", "none"):
         raise ConfigError(f'[notifier] kind must be "json", "command" or "none", got "{notifier.kind}"')
     if notifier.kind == "json" and bool(notifier.url_file) == bool(notifier.url_env):
@@ -115,7 +126,7 @@ def load(path: Path | None = None) -> Config:
         with path.open("rb") as stream:
             data = tomllib.load(stream)
     except FileNotFoundError:
-        raise ConfigError(f"no config file at {path}; see docs/config.md for a starting point") from None
+        raise ConfigError(f"no config file at {path}; the README quick start shows a minimal one") from None
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path} is not valid TOML: {exc}") from exc
     unknown = sorted(set(data) - {"host", "client", "browser_host", "notifier"})

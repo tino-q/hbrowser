@@ -116,6 +116,10 @@ class Client:
 
     def remote_protocol(self) -> str:
         result = self.shell(f"{self.python()} {self.driver_path()} protocol-version 2>/dev/null", capture=True)
+        if not self.local and result.returncode == 255:
+            # 255 is ssh's own failure, not the driver's: provisioning would fail the same way.
+            host = self.config.host
+            raise ClientError(f"could not reach {host.user}@{host.address} over SSH; run `hbrowser doctor`")
         return result.stdout.decode().strip()
 
     def provision(self) -> None:
@@ -144,7 +148,10 @@ class Client:
             image = self.shell(f"cat {quoted}", capture=True)
             if image.returncode != 0:
                 raise ClientError(f"could not read the screenshot {remote} from the browser host")
-            output.write_bytes(image.stdout)
+            try:
+                output.write_bytes(image.stdout)
+            except OSError as exc:
+                raise ClientError(f"could not write {output}: {exc.strerror}") from None
         finally:
             self.shell(f"rm -f {quoted}")
 

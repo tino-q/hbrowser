@@ -98,6 +98,10 @@ def test_shot_brings_the_png_to_the_local_path_and_leaves_nothing_behind(browser
     assert browser.ok("-c", "work", "shot", str(output), tab) == f"{output}\n"
     assert output.read_bytes().startswith(b"\x89PNG")
     assert list((browser.root / "state" / "shots").iterdir()) == []
+    unwritable = browser.run("-c", "work", "shot", str(tmp_path / "missing-dir" / "page.png"), tab)
+    assert (
+        unwritable.returncode == 1 and "could not write" in unwritable.stderr and "Traceback" not in unwritable.stderr
+    )
 
 
 def test_cookies_are_filtered_by_url(browser):

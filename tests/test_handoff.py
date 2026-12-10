@@ -28,7 +28,7 @@ def test_help_me_returns_zero_once_someone_runs_done(installation, tmp_path):
     installation.write_config(NOTIFY_TO_FILE.format(path=note))
     waiting = installation.popen("help-me", "enter the 2FA code", "--timeout", "30s")
     body = wait_for_file(note)
-    assert "enter the 2FA code" in body and "hbrowser done default" in body and "physical screen" in body
+    assert "enter the 2FA code" in body and "hbrowser done default" in body and "hbrowser vnc-info default" in body
     assert waiting.poll() is None, "help-me must still be blocked"
     installation.ok("done", "default")
     assert waiting.wait(timeout=15) == 0
