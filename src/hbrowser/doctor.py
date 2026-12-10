@@ -29,7 +29,7 @@ print(json.dumps({
     "login_users": sorted(u.pw_name for u in pwd.getpwall()
                           if 1000 <= u.pw_uid < 65000 and not u.pw_shell.endswith(("nologin", "false"))),
     "foreign_displays": sorted(name for name in (os.listdir(sockets) if os.path.isdir(sockets) else [])
-                               if os.stat(os.path.join(sockets, name)).st_uid != os.getuid()),
+                               if os.stat(os.path.join(sockets, name)).st_uid not in (0, os.getuid())),
 }))
 """
 
