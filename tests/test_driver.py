@@ -609,6 +609,17 @@ class DisplayTests(IsolatedTest):
             self.assertTrue(cdp.assign_display("beta")["vnc_view_only"])
             self.assertNotIn("vnc_view_only", cdp.assign_display("beta", full=True))
 
+    def test_a_context_can_be_created_directly_on_a_virtual_screen(self):
+        # On a host without a physical screen the first start on :0 would fail.
+        with mock.patch.object(cdp, "start_instance") as start:
+            record = cdp.create_context("alpha", virtual_screen=True)
+            again = cdp.create_context("alpha", virtual_screen=True)
+            plain = cdp.create_context("beta")
+        self.assertEqual((record["display"], record["vnc_port"]), (":10", 5910))
+        self.assertEqual(start.call_args_list[0].args[0]["display"], ":10")
+        self.assertEqual(again["display"], ":10")
+        self.assertNotIn("display", plain)
+
     def test_changing_the_display_takes_down_a_leftover_xvnc(self):
         cdp.save_registry(
             {"version": 1, "contexts": {"beta": dict(self.record("beta", port=9228), display=":10", vnc_port=5910)}}

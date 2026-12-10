@@ -36,7 +36,7 @@ from websocket import create_connection
 
 DEFAULT_PORT = 9222
 FIRST_NAMED_PORT = 9223
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 DEFAULT_DESCRIPTION = "Default profile on the physical screen."
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 TIMEOUT = int(os.environ.get("HBROWSER_CDP_TIMEOUT", "180"))
@@ -816,7 +816,7 @@ def resolved_context(slug: str, exclusive: bool = False):
             yield record
 
 
-def create_context(name: str) -> dict:
+def create_context(name: str, virtual_screen: bool = False) -> dict:
     slug = normalize_name(name)
     if slug == "default":
         raise HBrowserError("context 'default' is reserved and cannot be created")
@@ -837,6 +837,10 @@ def create_context(name: str) -> dict:
                     "active": True,
                     **initial_metadata(slug),
                 }
+            if virtual_screen and not record.get("display"):
+                # A host without a physical screen has no :0 for the first start.
+                number = allocate_display(registry)
+                record.update({"display": f":{number}", "vnc_port": 5900 + number})
             ensure_private_dir(Path(record["data_dir"]))
             registry["contexts"][slug] = record
             save_registry(registry)
@@ -1151,9 +1155,11 @@ def context_command(args: list[str]) -> None:
     require_args(args, 1, "hbrowser context <create|list|show|describe|set-display|remove> ...")
     action, rest = args[0], args[1:]
     if action == "create":
-        require_args(rest, 1, "hbrowser context create <name>")
-        record = create_context(rest[0])
-        print(f"context {normalize_name(rest[0])} ready on :{record['port']} at {record['data_dir']}")
+        if not rest or rest[1:] not in ([], ["--virtual-screen"]):
+            raise HBrowserError("usage: hbrowser context create <name> [--virtual-screen]")
+        record = create_context(rest[0], virtual_screen=rest[1:] == ["--virtual-screen"])
+        screen = f", display {record['display']}" if record.get("display") else ""
+        print(f"context {normalize_name(rest[0])} ready on :{record['port']}{screen} at {record['data_dir']}")
     elif action == "list":
         if rest not in ([], ["--all"]):
             raise HBrowserError("usage: hbrowser context list [--all]")

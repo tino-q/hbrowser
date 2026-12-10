@@ -3,7 +3,8 @@
 Usage:
   hbrowser context list [--all]              list contexts and their descriptions
   hbrowser context show <name>               print one context as JSON
-  hbrowser context create <name>             create or reactivate a context and start it
+  hbrowser context create <name> [--virtual-screen]
+                                             create or reactivate a context and start it
   hbrowser context describe <name> --description <text>
   hbrowser context remove <name>             stop it and keep the profile
   hbrowser context set-display <name> [--view-only | --full | --off]
