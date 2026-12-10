@@ -42,6 +42,19 @@ def test_help_me_gives_up_with_exit_3_and_withdraws_the_request(installation):
     assert late.returncode == 1 and "no pending help request" in late.stderr
 
 
+def test_a_second_question_is_refused_with_one_line_while_the_first_waits(installation):
+    waiting = installation.popen("help-me", "first question", "--timeout", "30s")
+    deadline = time.monotonic() + 10
+    while not (installation.root / "state" / "help" / "default.json").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    second = installation.run("help-me", "second question", "--timeout", "30s")
+    assert second.returncode == 1
+    assert second.stderr.count("\n") == 1 and "already waiting for a person (first question)" in second.stderr
+    installation.ok("done", "default")
+    assert waiting.wait(timeout=15) == 0
+
+
 def test_done_without_a_request_is_an_error(installation):
     result = installation.run("done", "default")
     assert result.returncode == 1 and "no pending help request" in result.stderr

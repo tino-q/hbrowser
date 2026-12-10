@@ -21,6 +21,14 @@ class ClientError(Exception):
     pass
 
 
+class DriverFailed(ClientError):
+    """The driver already printed why; the client only passes its exit code on."""
+
+    def __init__(self, returncode: int):
+        super().__init__(f"the driver exited with {returncode}")
+        self.returncode = returncode
+
+
 def driver_source() -> Path:
     return Path(str(resources.files("hbrowser") / "driver" / "hbrowser_driver.py"))
 
@@ -111,7 +119,7 @@ class Client:
     def driver_output(self, *args: str, stdin: str | None = None) -> str:
         result = self.driver(*args, stdin=stdin, capture=True)
         if result.returncode != 0:
-            raise ClientError(f"driver {args[0]} failed (exit {result.returncode})")
+            raise DriverFailed(result.returncode)
         return result.stdout.decode()
 
     def remote_protocol(self) -> str:

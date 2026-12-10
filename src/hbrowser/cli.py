@@ -46,7 +46,7 @@ import time
 from pathlib import Path
 
 from hbrowser import __version__, doctor, notify
-from hbrowser.client import Client, ClientError, ssh_argv
+from hbrowser.client import Client, ClientError, DriverFailed, ssh_argv
 from hbrowser.config import Config, ConfigError, load, parse_duration
 
 HOST_WIDE = ("run", "shell", "provision", "doctor", "done", "vnc-info")
@@ -210,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     except UsageError as exc:
         print(f"hbrowser: usage: {exc}", file=sys.stderr)
         return 2
+    except DriverFailed as exc:
+        return exc.returncode
     except (ConfigError, ClientError) as exc:
         print(f"hbrowser: {exc}", file=sys.stderr)
         return 1

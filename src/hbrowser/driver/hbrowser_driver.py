@@ -1064,7 +1064,9 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
     port = int(record["port"])
     if action == "targets":
         for target in pages(port):
-            print(f"{target['id']}  {target.get('title', '')[:40]:40}  {target['url']}")
+            # One tab per line, whatever the page put in its title.
+            title = " ".join(target.get("title", "").split())
+            print(f"{target['id']}  {title[:40]:40}  {target['url']}")
         return
     if action == "new":
         # Chrome decodes the /json/new query once: without encoding everything,
