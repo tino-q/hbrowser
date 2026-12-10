@@ -4,6 +4,7 @@
 Public contexts are independent Chrome processes with persistent user-data dirs;
 they are not ephemeral CDP BrowserContexts.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -12,7 +13,6 @@ import contextlib
 import fcntl
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shlex
@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from websocket import create_connection
 
@@ -88,7 +89,9 @@ def registry_path() -> Path:
 
 def normalize_name(name: str) -> str:
     if not NAME_RE.fullmatch(name or ""):
-        raise HBrowserError("context name must start with an ASCII letter, contain only letters, numbers, - or _, and be at most 32 characters")
+        raise HBrowserError(
+            "context name must start with an ASCII letter, contain only letters, numbers, - or _, and be at most 32 characters"
+        )
     return name.lower()
 
 
@@ -203,7 +206,9 @@ def select_context(cli_context: str | None, environ: dict | None = None) -> tupl
 def reject_named_port_override(slug: str, environ: dict | None = None) -> None:
     environ = os.environ if environ is None else environ
     if slug != "default" and "HBROWSER_PORT" in environ:
-        raise HBrowserError("HBROWSER_PORT is valid only for context 'default'; named contexts get their port from the remote registry")
+        raise HBrowserError(
+            "HBROWSER_PORT is valid only for context 'default'; named contexts get their port from the remote registry"
+        )
 
 
 def port_is_free(port: int) -> bool:
@@ -242,7 +247,11 @@ def display_in_use(number: int) -> bool:
 def allocate_display(registry: dict, first: int = FIRST_DISPLAY, last: int = LAST_DISPLAY) -> int:
     # A display turned off with `set-display --off` stays reserved for its context.
     reserved = {display_number(item) for item in registry["contexts"].values()}
-    reserved |= {int(item["retired_display"].lstrip(":")) for item in registry["contexts"].values() if item.get("retired_display")}
+    reserved |= {
+        int(item["retired_display"].lstrip(":"))
+        for item in registry["contexts"].values()
+        if item.get("retired_display")
+    }
     for number in range(first, last + 1):
         if number not in reserved and not display_in_use(number) and port_is_free(5900 + number):
             return number
@@ -347,7 +356,9 @@ def verified_instance(record: dict, require_cdp: bool = True) -> tuple[int, dict
     port = int(record["port"])
     state, pid, pids = inspect_process(port, record["data_dir"])
     if state == "conflict":
-        raise HBrowserError(f"conflict: port {port} is owned by unexpected PID(s) {pids_text(pids)}; refusing to connect")
+        raise HBrowserError(
+            f"conflict: port {port} is owned by unexpected PID(s) {pids_text(pids)}; refusing to connect"
+        )
     if state == "down":
         raise HBrowserError(f"context is down on port {port}; run: hbrowser -c <name> up")
     version = browser_version(port)
@@ -371,11 +382,12 @@ def pick(port: int, target_id: str | None = None):
         raise HBrowserError(f"target {target_id} not found in the selected context")
     if len(targets) == 1 and targets[0].get("url") == "about:blank":
         return targets[0]
-    listing = "\n".join(f'  {t["id"]}  {t.get("title", "")[:40]:40}  {t["url"]}' for t in targets)
+    listing = "\n".join(f"  {t['id']}  {t.get('title', '')[:40]:40}  {t['url']}" for t in targets)
     raise HBrowserError(
         "no target given: pass a target id (never guessed, another job may own the tab).\n"
         f"Open pages:\n{listing}\n"
-        "Use `hbrowser open <url>` to get your own tab id.")
+        "Use `hbrowser open <url>` to get your own tab id."
+    )
 
 
 def cookie_matches(cookie: dict, url: str) -> bool:
@@ -410,11 +422,18 @@ def browser_cookies(port: int, url: str) -> list[dict]:
 INPUT_PAUSE = 0.05
 # name -> (key, code, windowsVirtualKeyCode, text). Text is what the key inserts.
 KEYS = {
-    "f": ("f", "KeyF", 70, "f"), "k": ("k", "KeyK", 75, "k"), "j": ("j", "KeyJ", 74, "j"),
-    "l": ("l", "KeyL", 76, "l"), "m": ("m", "KeyM", 77, "m"), "space": (" ", "Space", 32, " "),
-    "Escape": ("Escape", "Escape", 27, ""), "ArrowRight": ("ArrowRight", "ArrowRight", 39, ""),
-    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, ""), "Enter": ("Enter", "Enter", 13, "\r"),
-    "Tab": ("Tab", "Tab", 9, ""), "Backspace": ("Backspace", "Backspace", 8, ""),
+    "f": ("f", "KeyF", 70, "f"),
+    "k": ("k", "KeyK", 75, "k"),
+    "j": ("j", "KeyJ", 74, "j"),
+    "l": ("l", "KeyL", 76, "l"),
+    "m": ("m", "KeyM", 77, "m"),
+    "space": (" ", "Space", 32, " "),
+    "Escape": ("Escape", "Escape", 27, ""),
+    "ArrowRight": ("ArrowRight", "ArrowRight", 39, ""),
+    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "Enter": ("Enter", "Enter", 13, "\r"),
+    "Tab": ("Tab", "Tab", 9, ""),
+    "Backspace": ("Backspace", "Backspace", 8, ""),
 }
 # Follows open shadow roots and same-origin iframes. A cross-origin iframe can't be
 # inspected from here, so it counts as editable (embedded payment/login forms).
@@ -430,9 +449,15 @@ def input_pause() -> None:
     time.sleep(INPUT_PAUSE)
 
 
-def press_key(connection: "CDP", key: str, code: str, vk: int, text: str) -> None:
-    connection.cmd("Input.dispatchKeyEvent", type="keyDown" if text else "rawKeyDown", key=key, code=code,
-                   windowsVirtualKeyCode=vk, text=text)
+def press_key(connection: CDP, key: str, code: str, vk: int, text: str) -> None:
+    connection.cmd(
+        "Input.dispatchKeyEvent",
+        type="keyDown" if text else "rawKeyDown",
+        key=key,
+        code=code,
+        windowsVirtualKeyCode=vk,
+        text=text,
+    )
     connection.cmd("Input.dispatchKeyEvent", type="keyUp", key=key, code=code, windowsVirtualKeyCode=vk)
 
 
@@ -581,8 +606,9 @@ VIEW_ONLY_PARAMS = ["AcceptKeyEvents", "AcceptPointerEvents", "AcceptCutText", "
 
 
 def xvnc_view_only_args() -> list[str]:
-    return ([f"-{param}=0" for param in VIEW_ONLY_PARAMS]
-            + ["-AllowOverride=Desktop,SendCutText,SendPrimary,SetPrimary," + ",".join(VIEW_ONLY_PARAMS)])
+    return [f"-{param}=0" for param in VIEW_ONLY_PARAMS] + [
+        "-AllowOverride=Desktop,SendCutText,SendPrimary,SetPrimary," + ",".join(VIEW_ONLY_PARAMS)
+    ]
 
 
 def ensure_xvnc(number: int, view_only: bool = False) -> None:
@@ -605,13 +631,30 @@ def ensure_xvnc(number: int, view_only: bool = False) -> None:
     log_path = log_dir / f"xvnc-{number}.log"
     with log_path.open("ab") as log:
         subprocess.Popen(
-            ["Xvnc", f":{number}", "-geometry", f"{SCREEN_WIDTH}x{SCREEN_HEIGHT}", "-depth", "24",
-             "-rfbport", str(5900 + number), "-localhost", "-nolisten", "tcp", "-SecurityTypes", "None",
-             # Xvnc only lets AcceptKeyEvents change at runtime if AllowOverride lists it.
-             # No viewer may resize the desktop: Chrome keeps its size, and anything
-             # outside a shrunken screen would be invisible.
-             *(xvnc_view_only_args() if view_only else ["-AcceptSetDesktopSize=0"])],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            [
+                "Xvnc",
+                f":{number}",
+                "-geometry",
+                f"{SCREEN_WIDTH}x{SCREEN_HEIGHT}",
+                "-depth",
+                "24",
+                "-rfbport",
+                str(5900 + number),
+                "-localhost",
+                "-nolisten",
+                "tcp",
+                "-SecurityTypes",
+                "None",
+                # Xvnc only lets AcceptKeyEvents change at runtime if AllowOverride lists it.
+                # No viewer may resize the desktop: Chrome keeps its size, and anything
+                # outside a shrunken screen would be invisible.
+                *(xvnc_view_only_args() if view_only else ["-AcceptSetDesktopSize=0"]),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     socket_path = x_tmp() / ".X11-unix" / f"X{number}"
     if not wait_for(lambda: xvnc_state(number)[0] == "owned" and socket_path.exists(), START_TIMEOUT):
         raise HBrowserError(f"Xvnc did not start on display :{number}; see {log_path}")
@@ -650,7 +693,9 @@ def stop_instance(record: dict, force: bool = False) -> None:
             raise HBrowserError(f"context is down but profile remains locked: {record['data_dir']}")
         return
     if state == "conflict":
-        raise HBrowserError(f"conflict: port {record['port']} is owned by unexpected PID(s) {pids_text(pids)}; refusing to stop it")
+        raise HBrowserError(
+            f"conflict: port {record['port']} is owned by unexpected PID(s) {pids_text(pids)}; refusing to stop it"
+        )
     version = browser_version(int(record["port"]))
     if version is not None:
         connection = None
@@ -665,7 +710,9 @@ def stop_instance(record: dict, force: bool = False) -> None:
                 with contextlib.suppress(Exception):
                     connection.close()
     elif not force:
-        raise HBrowserError(f"Chrome PID {pid} owns the expected profile but CDP is unavailable; only up --force may terminate it")
+        raise HBrowserError(
+            f"Chrome PID {pid} owns the expected profile but CDP is unavailable; only up --force may terminate it"
+        )
     if wait_for(lambda: fully_stopped(int(pid), record), STOP_TIMEOUT):
         return
     if not force:
@@ -722,13 +769,20 @@ def start_instance(record: dict) -> None:
         "about:blank",
     ]
     try:
-        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True
+        )
     finally:
         log.close()
-    healthy = lambda: inspect_process(port, record["data_dir"])[0] == "owned" and browser_version(port) is not None
+
+    def healthy() -> bool:
+        return inspect_process(port, record["data_dir"])[0] == "owned" and browser_version(port) is not None
+
     if not wait_for(healthy, START_TIMEOUT):
         state, _, pids = inspect_process(port, record["data_dir"])
-        raise HBrowserError(f"Chrome did not become healthy on port {port} (state {state}, PIDs {pids}); see {log_path}")
+        raise HBrowserError(
+            f"Chrome did not become healthy on port {port} (state {state}, PIDs {pids}); see {log_path}"
+        )
 
 
 @contextlib.contextmanager
@@ -782,7 +836,9 @@ def assign_display(name: str, view_only: bool = False, off: bool = False, full: 
             record = context_record(slug, registry)
             state = context_state(record)
             if state == "conflict":
-                raise HBrowserError(f"context '{slug}' has a port conflict on {record['port']}; resolve it before changing its display")
+                raise HBrowserError(
+                    f"context '{slug}' has a port conflict on {record['port']}; resolve it before changing its display"
+                )
             if state != "down":
                 raise HBrowserError(f"context '{slug}' is running; stop it first: hbrowser -c {slug} stop")
             # Chrome is down but its Xvnc may still be up: it would be reused with
@@ -795,8 +851,11 @@ def assign_display(name: str, view_only: bool = False, off: bool = False, full: 
                     record["retired_display"] = record.pop("display")
                 record.pop("vnc_port", None)
             else:
-                number = display_number(record) or (int(record["retired_display"].lstrip(":")) if record.get("retired_display")
-                                                    else allocate_display(registry))
+                number = display_number(record) or (
+                    int(record["retired_display"].lstrip(":"))
+                    if record.get("retired_display")
+                    else allocate_display(registry)
+                )
                 record.pop("retired_display", None)
                 record.update({"display": f":{number}", "vnc_port": 5900 + number})
                 # Dropping view-only is explicit (--full); otherwise it is kept.
@@ -822,16 +881,26 @@ def list_contexts(include_all: bool = False) -> None:
     with registry_lock(False):
         registry = load_registry()
         records = {"default": context_record("default", registry)}
-        records.update({slug: dict(record) for slug, record in registry["contexts"].items()
-                        if slug != "default" and not record.get("sandbox") and (include_all or record.get("active"))})
+        records.update(
+            {
+                slug: dict(record)
+                for slug, record in registry["contexts"].items()
+                if slug != "default" and not record.get("sandbox") and (include_all or record.get("active"))
+            }
+        )
         up_count = 0
         for slug, record in sorted(records.items(), key=lambda pair: (pair[0] != "default", pair[0])):
             with context_lock(slug, False):
                 state = context_state(record) if record.get("active", True) else "inactive"
             up_count += state == "up"
-            print(f"{slug}\t{record['port']}\t{state}\t{record['data_dir']}\tdescription={record.get('description') or '-'}")
+            print(
+                f"{slug}\t{record['port']}\t{state}\t{record['data_dir']}\tdescription={record.get('description') or '-'}"
+            )
         if up_count > 4:
-            print(f"warning: {up_count} Chrome instances are running; each one holds memory on the browser host", file=sys.stderr)
+            print(
+                f"warning: {up_count} Chrome instances are running; each one holds memory on the browser host",
+                file=sys.stderr,
+            )
 
 
 def public_manifest(slug: str, record: dict) -> dict:
@@ -903,8 +972,15 @@ def lifecycle(slug: str, action: str, force: bool = False) -> None:
                 return
             version = browser_version(int(record["port"]))
             if version is None:
-                raise HBrowserError(f"Chrome PID {pid} owns context '{slug}' but CDP on port {record['port']} is not responding")
-            print("CDP OK —", version.get("Browser", "Chrome"), f"(context {slug}, port {record['port']}, display {record.get('display', ':0')})")
+                raise HBrowserError(
+                    f"Chrome PID {pid} owns context '{slug}' but CDP on port {record['port']} is not responding"
+                )
+            print(
+                "CDP OK —",
+                version.get("Browser", "Chrome"),
+                f"(context {slug}, port {record['port']}, display {record.get('display', ':0')})",
+            )
+
 
 def new_screenshot_path() -> str:
     directory = state_dir() / "shots"
@@ -919,7 +995,7 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
     port = int(record["port"])
     if action == "targets":
         for target in pages(port):
-            print(f'{target["id"]}  {target.get("title", "")[:40]:40}  {target["url"]}')
+            print(f"{target['id']}  {target.get('title', '')[:40]:40}  {target['url']}")
         return
     if action == "new":
         # Chrome decodes the /json/new query once: without encoding everything,
@@ -942,8 +1018,11 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             if action == "maximize":
                 window = connection.cmd("Browser.getWindowForTarget", targetId=target["id"])
                 # Without a window manager (Xvnc) the "maximized" state does nothing.
-                bounds = ({"windowState": "maximized"} if display_number(record) is None
-                          else {"left": 0, "top": 0, "width": SCREEN_WIDTH, "height": SCREEN_HEIGHT})
+                bounds = (
+                    {"windowState": "maximized"}
+                    if display_number(record) is None
+                    else {"left": 0, "top": 0, "width": SCREEN_WIDTH, "height": SCREEN_HEIGHT}
+                )
                 connection.cmd("Browser.setWindowBounds", windowId=window["windowId"], bounds=bounds)
         finally:
             connection.close()
@@ -959,7 +1038,9 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
         print(json.dumps(browser_cookies(port, url), ensure_ascii=False))
         return
 
-    target_offset = {"nav": 1, "eval": 1, "click": 1, "key": 1, "type": 1, "cookies": 1, "shot": 1, "shot-auto": 0}[action]
+    target_offset = {"nav": 1, "eval": 1, "click": 1, "key": 1, "type": 1, "cookies": 1, "shot": 1, "shot-auto": 0}[
+        action
+    ]
     target_id = args[target_offset] if len(args) > target_offset and args[target_offset] else None
     target = pick(port, target_id)
     connection = CDP(target["webSocketDebuggerUrl"])
@@ -975,13 +1056,19 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             title = connection.cmd("Runtime.evaluate", expression="document.title", returnByValue=True)
             print("loaded:", title["result"].get("value"))
         elif action == "eval":
-            result = connection.cmd("Runtime.evaluate", expression=arg_or_stdin(args[0]), returnByValue=True, awaitPromise=True)
+            result = connection.cmd(
+                "Runtime.evaluate", expression=arg_or_stdin(args[0]), returnByValue=True, awaitPromise=True
+            )
             if "exceptionDetails" in result:
                 raise HBrowserError("JS error: " + result["exceptionDetails"].get("text", "?"))
             print(json.dumps(result["result"].get("value"), ensure_ascii=False))
         elif action == "click":
             selector = arg_or_stdin(args[0])
-            expression = "(()=>{const e=document.querySelector(" + json.dumps(selector) + ");if(!e)return null;const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()"
+            expression = (
+                "(()=>{const e=document.querySelector("
+                + json.dumps(selector)
+                + ");if(!e)return null;const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()"
+            )
             rect = connection.cmd("Runtime.evaluate", returnByValue=True, expression=expression)["result"].get("value")
             if not rect:
                 raise HBrowserError("selector not found: " + selector)
@@ -989,8 +1076,10 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
             connection.cmd("Input.dispatchMouseEvent", type="mouseMoved", x=rect["x"], y=rect["y"])
             for event in ("mousePressed", "mouseReleased"):
                 input_pause()
-                connection.cmd("Input.dispatchMouseEvent", type=event, x=rect["x"], y=rect["y"], button="left", clickCount=1)
-            print(f'clicked {selector} @ {round(rect["x"])},{round(rect["y"])}')
+                connection.cmd(
+                    "Input.dispatchMouseEvent", type=event, x=rect["x"], y=rect["y"], button="left", clickCount=1
+                )
+            print(f"clicked {selector} @ {round(rect['x'])},{round(rect['y'])}")
         elif action == "key":
             name = args[0]
             press_key(connection, *KEYS.get(name, (name, name, 0, name if len(name) == 1 else "")))
@@ -998,7 +1087,9 @@ def perform_action(record: dict, action: str, args: list[str]) -> None:
         elif action == "type":
             text = arg_or_stdin(args[0]).replace("\r\n", "\n").replace("\r", "\n")
             # Typing with nothing focused goes nowhere and exits 0: fail instead.
-            if not connection.cmd("Runtime.evaluate", returnByValue=True, expression=FOCUSED_EDITABLE)["result"].get("value"):
+            if not connection.cmd("Runtime.evaluate", returnByValue=True, expression=FOCUSED_EDITABLE)["result"].get(
+                "value"
+            ):
                 raise HBrowserError("type: no editable element has focus; `hbrowser click` the field first")
             named = {"\n": KEYS["Enter"], "\t": KEYS["Tab"]}
             for done, char in enumerate(text):
@@ -1060,13 +1151,21 @@ def context_command(args: list[str]) -> None:
     elif action == "set-display":
         if not rest or len(rest) > 2 or rest[1:] not in ([], ["--view-only"], ["--full"], ["--off"]):
             raise HBrowserError("usage: hbrowser context set-display <name> [--view-only | --full | --off]")
-        record = assign_display(rest[0], view_only=rest[1:] == ["--view-only"], off=rest[1:] == ["--off"], full=rest[1:] == ["--full"])
+        record = assign_display(
+            rest[0], view_only=rest[1:] == ["--view-only"], off=rest[1:] == ["--off"], full=rest[1:] == ["--full"]
+        )
         slug = normalize_name(rest[0])
         if not record.get("display"):
             print(f"context {slug} back on the physical screen :0; start it with: hbrowser -c {slug} up")
         else:
-            mode = " view-only for VNC clients (hbrowser -c {0} vnc-control on to type)".format(slug) if record.get("vnc_view_only") else ""
-            print(f"context {slug} on display {record['display']} (VNC 127.0.0.1:{record['vnc_port']}){mode}; start it with: hbrowser -c {slug} up")
+            mode = (
+                f" view-only for VNC clients (hbrowser -c {slug} vnc-control on to type)"
+                if record.get("vnc_view_only")
+                else ""
+            )
+            print(
+                f"context {slug} on display {record['display']} (VNC 127.0.0.1:{record['vnc_port']}){mode}; start it with: hbrowser -c {slug} up"
+            )
     elif action == "remove":
         require_args(rest, 1, "hbrowser context remove <name>")
         remove_context(rest[0])
@@ -1100,8 +1199,11 @@ def running_contexts() -> int:
     with registry_lock(False):
         registry = load_registry()
     records = {**registry["contexts"], "default": context_record("default", registry)}
-    return sum(context_state(record) == "up" for record in records.values()
-               if record.get("active") and not record.get("sandbox"))
+    return sum(
+        context_state(record) == "up"
+        for record in records.values()
+        if record.get("active") and not record.get("sandbox")
+    )
 
 
 def active_sandboxes(registry: dict) -> int:
@@ -1125,15 +1227,24 @@ def start_sandbox(owner: str, purpose: str) -> str:
         registry = load_registry()
         running = contexts + active_sandboxes(registry)
         if running >= MAX_CHROME:
-            raise HBrowserError(f"{running} Chrome instances already running (soft cap {MAX_CHROME}); "
-                            "stop a sandbox first: hbrowser sandbox list")
+            raise HBrowserError(
+                f"{running} Chrome instances already running (soft cap {MAX_CHROME}); "
+                "stop a sandbox first: hbrowser sandbox list"
+            )
         slug = new_sandbox_id(registry)
         number = allocate_display(registry, FIRST_SANDBOX_DISPLAY, LAST_SANDBOX_DISPLAY)
         record = {
-            "display_name": slug, "port": allocate_port(registry), "data_dir": str(sandbox_root() / slug),
-            "active": True, "description": purpose, "sandbox": True, "owner": owner, "purpose": purpose,
+            "display_name": slug,
+            "port": allocate_port(registry),
+            "data_dir": str(sandbox_root() / slug),
+            "active": True,
+            "description": purpose,
+            "sandbox": True,
+            "owner": owner,
+            "purpose": purpose,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "display": f":{number}", "vnc_port": 5900 + number,
+            "display": f":{number}",
+            "vnc_port": 5900 + number,
         }
         ensure_private_dir(Path(record["data_dir"]) / "Default")
         (Path(record["data_dir"]) / "Default" / "Preferences").write_text(json.dumps(SANDBOX_PREFERENCES))
@@ -1155,7 +1266,10 @@ def start_sandbox(owner: str, purpose: str) -> str:
             stop_sandbox(slug)
         except HBrowserError as exc:
             if "was stopped and deleted" not in str(exc):
-                print(f"hbrowser: rollback of {slug} failed, clean it with `hbrowser sandbox stop {slug}`: {exc}", file=sys.stderr)
+                print(
+                    f"hbrowser: rollback of {slug} failed, clean it with `hbrowser sandbox stop {slug}`: {exc}",
+                    file=sys.stderr,
+                )
         raise
     return slug
 
@@ -1185,10 +1299,18 @@ def stop_sandbox(name: str) -> None:
         purge_sandbox_profile(record)
     with registry_lock(True):
         registry = load_registry()
-        tombstone = {key: registry["contexts"][slug][key] for key in ("display_name", "port", "data_dir", "owner", "purpose", "created_at")}
+        tombstone = {
+            key: registry["contexts"][slug][key]
+            for key in ("display_name", "port", "data_dir", "owner", "purpose", "created_at")
+        }
         # The port stays reserved forever; the display goes back to the pool.
-        registry["contexts"][slug] = {**tombstone, "active": False, "sandbox": True, "description": record["purpose"],
-                                      "stopped_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        registry["contexts"][slug] = {
+            **tombstone,
+            "active": False,
+            "sandbox": True,
+            "description": record["purpose"],
+            "stopped_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
         save_registry(registry)
     used_marker(slug).unlink(missing_ok=True)
     help_path(slug).unlink(missing_ok=True)
@@ -1198,14 +1320,18 @@ def stop_sandbox(name: str) -> None:
 def list_sandboxes() -> None:
     with registry_lock(False):
         registry = load_registry()
-    sandboxes = {slug: record for slug, record in registry["contexts"].items() if record.get("sandbox") and record.get("active")}
+    sandboxes = {
+        slug: record for slug, record in registry["contexts"].items() if record.get("sandbox") and record.get("active")
+    }
     for slug, record in sorted(sandboxes.items(), key=lambda pair: pair[1]["created_at"]):
         try:
             used = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(used_marker(slug).stat().st_mtime))
         except FileNotFoundError:
             used = "-"
-        print(f"{slug}	{context_state(record)}	{record['display']}	owner={record['owner']}	"
-              f"created={record['created_at']}	used={used}	purpose={record['purpose']}")
+        print(
+            f"{slug}	{context_state(record)}	{record['display']}	owner={record['owner']}	"
+            f"created={record['created_at']}	used={used}	purpose={record['purpose']}"
+        )
 
 
 def sandbox_command(args: list[str]) -> None:
@@ -1246,8 +1372,11 @@ def pending_help(slug: str) -> dict | None:
 
 def request_help(slug: str, record: dict, reason: str, timeout: int) -> dict:
     request = {
-        "reason": validate_text("reason", reason), "owner": record.get("owner", ""),
-        "since": int(time.time()), "deadline": int(time.time()) + timeout, "done": False,
+        "reason": validate_text("reason", reason),
+        "owner": record.get("owner", ""),
+        "since": int(time.time()),
+        "deadline": int(time.time()) + timeout,
+        "done": False,
     }
     ensure_private_dir(help_path(slug).parent)
     write_help(slug, request)
@@ -1335,8 +1464,12 @@ def vnc_control(record: dict, slug: str, mode: str, minutes: int = VNC_CONTROL_D
         raise HBrowserError(f"display :{number} is not running; start it with: hbrowser -c {slug} up")
     env = {**os.environ, "DISPLAY": f":{number}"}
     env.pop("XAUTHORITY", None)
+
     def get(param: str) -> str:
-        return subprocess.run(["vncconfig", "-display", f":{number}", "-get", param], env=env, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(
+            ["vncconfig", "-display", f":{number}", "-get", param], env=env, capture_output=True, text=True
+        ).stdout.strip()
+
     if mode == "expire":
         deadline = vnc_control_deadline(slug)
         if deadline is None or deadline > time.time():
@@ -1345,18 +1478,34 @@ def vnc_control(record: dict, slug: str, mode: str, minutes: int = VNC_CONTROL_D
     if mode in ("on", "off"):
         value = "1" if mode == "on" else "0"
         for param in VIEW_ONLY_PARAMS:
-            subprocess.run(["vncconfig", "-display", f":{number}", "-set", f"{param}={value}"], env=env, capture_output=True, text=True)
+            subprocess.run(
+                ["vncconfig", "-display", f":{number}", "-set", f"{param}={value}"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
             # vncconfig exits 0 even when Xvnc rejects the change: verify by reading back.
             if get(param) != value:
-                raise HBrowserError(f"could not set {param}={value} on :{number} (restart it: hbrowser -c {slug} stop && hbrowser -c {slug} up)")
+                raise HBrowserError(
+                    f"could not set {param}={value} on :{number} (restart it: hbrowser -c {slug} stop && hbrowser -c {slug} up)"
+                )
         path = vnc_control_deadline_path(slug)
         if mode == "off":
             path.unlink(missing_ok=True)
         else:
             ensure_private_dir(path.parent)
             path.write_text(str(int(time.time()) + minutes * 60))
-            subprocess.Popen(["sh", "-c", f"sleep {minutes * 60 + 2}; exec python3 {shlex.quote(str(Path(__file__).resolve()))} --context {shlex.quote(slug)} vnc-control expire"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen(
+                [
+                    "sh",
+                    "-c",
+                    f"sleep {minutes * 60 + 2}; exec python3 {shlex.quote(str(Path(__file__).resolve()))} --context {shlex.quote(slug)} vnc-control expire",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
     # The worst case wins: if any parameter stayed open, control is open.
     return "on" if any(get(param) == "1" for param in VIEW_ONLY_PARAMS) else "off"
 
@@ -1411,9 +1560,13 @@ def main(argv: list[str] | None = None) -> int:
             cancel_help(slug)
             return 0
         if action == "vnc-control":
-            valid = args in (["off"], ["status"], ["expire"], ["on"]) or (len(args) == 2 and args[0] == "on" and args[1].isdigit() and 0 < int(args[1]) <= 240)
+            valid = args in (["off"], ["status"], ["expire"], ["on"]) or (
+                len(args) == 2 and args[0] == "on" and args[1].isdigit() and 0 < int(args[1]) <= 240
+            )
             if not valid:
-                raise HBrowserError("usage: hbrowser -c <name> vnc-control on [minutes, default 15, max 240] | off | status")
+                raise HBrowserError(
+                    "usage: hbrowser -c <name> vnc-control on [minutes, default 15, max 240] | off | status"
+                )
             with resolved_context(slug, exclusive=False) as record:
                 pass
             minutes = int(args[1]) if len(args) == 2 else VNC_CONTROL_DEFAULT_MINUTES
@@ -1427,7 +1580,22 @@ def main(argv: list[str] | None = None) -> int:
             with resolved_context(slug, exclusive=False) as record:
                 pass
             return xrun(record, slug, arg_or_stdin(args[0]))
-        minimum = {"nav": 1, "new": 1, "eval": 1, "click": 1, "key": 1, "type": 1, "targets": 0, "cookies": 0, "title": 0, "close": 1, "shot": 1, "shot-auto": 0, "maximize": 0, "focus": 0}
+        minimum = {
+            "nav": 1,
+            "new": 1,
+            "eval": 1,
+            "click": 1,
+            "key": 1,
+            "type": 1,
+            "targets": 0,
+            "cookies": 0,
+            "title": 0,
+            "close": 1,
+            "shot": 1,
+            "shot-auto": 0,
+            "maximize": 0,
+            "focus": 0,
+        }
         if action not in minimum:
             raise HBrowserError(f"unknown action: {action}")
         require_args(args, minimum[action], f"hbrowser [-c name] {action}")

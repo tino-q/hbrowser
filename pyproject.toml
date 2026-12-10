@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hbrowser"
+version = "0.1.0"
+description = "Persistent, human-assistable Chrome for AI agents, over SSH and CDP."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Martín Queija", email = "16145141+tino-q@users.noreply.github.com" }]
+keywords = ["agents", "chrome", "cdp", "browser", "ssh", "human-in-the-loop"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+dependencies = ["websocket-client>=1.6"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+hbrowser = "hbrowser.cli:main"
+
+[project.urls]
+Repository = "https://github.com/tino-q/hbrowser"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hbrowser"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

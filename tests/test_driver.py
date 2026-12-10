@@ -4,11 +4,11 @@ import io
 import json
 import multiprocessing
 import os
-from pathlib import Path
 import stat
 import tempfile
 import unittest
 import urllib.parse
+from pathlib import Path
 from unittest import mock
 
 MODULE_PATH = Path(__file__).parents[1] / "src" / "hbrowser" / "driver" / "hbrowser_driver.py"
@@ -30,11 +30,15 @@ class IsolatedTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
-        self.env = mock.patch.dict(os.environ, {
-            "HBROWSER_STATE_DIR": str(root / "state"),
-            "HBROWSER_PROFILE_ROOT": str(root / "profiles"),
-            "HBROWSER_DEFAULT_DATA_DIR": "/srv/hbrowser/default-profile",
-        }, clear=False)
+        self.env = mock.patch.dict(
+            os.environ,
+            {
+                "HBROWSER_STATE_DIR": str(root / "state"),
+                "HBROWSER_PROFILE_ROOT": str(root / "profiles"),
+                "HBROWSER_DEFAULT_DATA_DIR": "/srv/hbrowser/default-profile",
+            },
+            clear=False,
+        )
         self.env.start()
         os.environ.pop("HBROWSER_PORT", None)
         os.environ.pop("HBROWSER_CONTEXT", None)
@@ -45,8 +49,10 @@ class IsolatedTest(unittest.TestCase):
 
     def record(self, name="alpha", active=True, port=9223):
         return {
-            "display_name": name.title(), "port": port,
-            "data_dir": str(cdp.profile_root() / name), "active": active,
+            "display_name": name.title(),
+            "port": port,
+            "data_dir": str(cdp.profile_root() / name),
+            "active": active,
             "description": "test",
         }
 
@@ -60,8 +66,11 @@ class NameAndSelectionTests(IsolatedTest):
     def test_unknown_or_inactive_context_never_falls_back_to_default(self):
         cdp.save_registry({"version": 1, "contexts": {"old": self.record("old", active=False)}})
         for name in ("unknown", "old"):
-            with self.subTest(name=name), mock.patch.object(cdp, "perform_action") as action, \
-                 contextlib.redirect_stderr(io.StringIO()):
+            with (
+                self.subTest(name=name),
+                mock.patch.object(cdp, "perform_action") as action,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
                 self.assertEqual(cdp.main(["-c", name, "targets"]), 1)
                 action.assert_not_called()
 
@@ -135,7 +144,9 @@ class RegistryTests(IsolatedTest):
         processes = [multiprocessing.Process(target=concurrent_create, args=(name, *args)) for name in ("one", "two")]
         for process in processes:
             process.start()
-        ready.get(timeout=5); ready.get(timeout=5); go.set()
+        ready.get(timeout=5)
+        ready.get(timeout=5)
+        go.set()
         for process in processes:
             process.join(5)
             self.assertEqual(process.exitcode, 0)
@@ -153,8 +164,10 @@ class RegistryTests(IsolatedTest):
         self.assertTrue(Path(first["data_dir"]).is_dir())
 
     def test_create_and_remove_reject_default(self):
-        with self.assertRaises(cdp.HBrowserError): cdp.create_context("default")
-        with self.assertRaises(cdp.HBrowserError): cdp.remove_context("DEFAULT")
+        with self.assertRaises(cdp.HBrowserError):
+            cdp.create_context("default")
+        with self.assertRaises(cdp.HBrowserError):
+            cdp.remove_context("DEFAULT")
 
     def test_remove_tombstones_without_deleting_profile(self):
         record = self.record()
@@ -171,9 +184,9 @@ class RegistryTests(IsolatedTest):
     def test_failed_stop_does_not_tombstone(self):
         cdp.save_registry({"version": 1, "contexts": {"alpha": self.record()}})
         with mock.patch.object(cdp, "stop_instance", side_effect=cdp.HBrowserError("stuck")):
-            with self.assertRaises(cdp.HBrowserError): cdp.remove_context("alpha")
+            with self.assertRaises(cdp.HBrowserError):
+                cdp.remove_context("alpha")
         self.assertTrue(cdp.load_registry()["contexts"]["alpha"]["active"])
-
 
     def test_failed_start_keeps_reserved_context_for_recovery(self):
         with mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("launch failed")):
@@ -230,7 +243,10 @@ class ProcessTests(IsolatedTest):
         self.assertEqual(cdp.inspect_process(9223, "x"), ("down", None, []))
 
     def test_verification_rejects_conflict_before_http(self):
-        with mock.patch.object(cdp, "inspect_process", return_value=("conflict", None, [9])), mock.patch.object(cdp, "browser_version") as http:
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("conflict", None, [9])),
+            mock.patch.object(cdp, "browser_version") as http,
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "conflict"):
                 cdp.verified_instance(self.record())
             http.assert_not_called()
@@ -239,7 +255,10 @@ class ProcessTests(IsolatedTest):
         with mock.patch.object(cdp, "inspect_process", return_value=("down", None, [])):
             with self.assertRaisesRegex(cdp.HBrowserError, "down"):
                 cdp.verified_instance(self.record())
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 8, [8])), mock.patch.object(cdp, "browser_version", return_value=None):
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 8, [8])),
+            mock.patch.object(cdp, "browser_version", return_value=None),
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "not responding"):
                 cdp.verified_instance(self.record())
 
@@ -263,7 +282,10 @@ class ProfileLockTests(IsolatedTest):
         lock = profile / "SingletonLock"
         os.symlink("host-123", lock)
         arguments = ["chrome", f"--user-data-dir={profile}"]
-        with mock.patch.object(cdp, "pid_alive", return_value=True), mock.patch.object(cdp, "process_arguments", return_value=arguments):
+        with (
+            mock.patch.object(cdp, "pid_alive", return_value=True),
+            mock.patch.object(cdp, "process_arguments", return_value=arguments),
+        ):
             self.assertEqual(cdp.profile_lock_state(str(profile)), "live")
             cdp.clear_stale_profile_locks(str(profile))
         self.assertTrue(os.path.lexists(lock))
@@ -280,7 +302,6 @@ class ManifestTests(IsolatedTest):
         record = cdp.load_registry()["contexts"]["alpha"]
         self.assertEqual(record["description"], "Shared team profile")
 
-
     def test_show_manifest_does_not_inspect_browser(self):
         with mock.patch.object(cdp, "inspect_process") as inspect, contextlib.redirect_stdout(io.StringIO()) as output:
             cdp.show_context("alpha")
@@ -289,19 +310,27 @@ class ManifestTests(IsolatedTest):
         self.assertEqual(shown["description"], "test")
         self.assertNotIn("expected_sessions", shown)
 
-
     def test_list_exposes_manifest_summary_and_hides_tombstones_by_default(self):
         alpha = self.record("alpha")
         alpha["description"] = "Personal profile for the example account"
         old = self.record("old", active=False, port=9224)
         cdp.save_registry({"version": 1, "contexts": {"alpha": alpha, "old": old}})
-        with mock.patch.object(cdp, "context_state", return_value="down"), contextlib.redirect_stdout(io.StringIO()) as output:
+        with (
+            mock.patch.object(cdp, "context_state", return_value="down"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
             cdp.list_contexts()
         text = output.getvalue()
-        self.assertIn("default\t9222\tdown\t/srv/hbrowser/default-profile\tdescription=Default profile on the physical screen.", text)
+        self.assertIn(
+            "default\t9222\tdown\t/srv/hbrowser/default-profile\tdescription=Default profile on the physical screen.",
+            text,
+        )
         self.assertIn("description=Personal profile for the example account", text)
         self.assertNotIn("old\t", text)
-        with mock.patch.object(cdp, "context_state", return_value="down"), contextlib.redirect_stdout(io.StringIO()) as output:
+        with (
+            mock.patch.object(cdp, "context_state", return_value="down"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
             cdp.list_contexts(include_all=True)
         self.assertIn("old\t9224\tinactive", output.getvalue())
 
@@ -311,13 +340,29 @@ class OutputCompatibilityTests(IsolatedTest):
         super().setUp()
         self.record_value = self.record()
         self.targets = [
-            {"id": "ABCDEF1234567890", "title": "Inbox", "url": "https://www.example.com/v2/", "type": "page", "webSocketDebuggerUrl": "ws://page"},
-            {"id": "XYZ", "title": "A" * 45, "url": "https://example.com/", "type": "page", "webSocketDebuggerUrl": "ws://page2"},
+            {
+                "id": "ABCDEF1234567890",
+                "title": "Inbox",
+                "url": "https://www.example.com/v2/",
+                "type": "page",
+                "webSocketDebuggerUrl": "ws://page",
+            },
+            {
+                "id": "XYZ",
+                "title": "A" * 45,
+                "url": "https://example.com/",
+                "type": "page",
+                "webSocketDebuggerUrl": "ws://page2",
+            },
         ]
 
     def capture(self, action, args):
         output = io.StringIO()
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), mock.patch.object(cdp, "pages", return_value=self.targets), contextlib.redirect_stdout(output):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "pages", return_value=self.targets),
+            contextlib.redirect_stdout(output),
+        ):
             cdp.perform_action(self.record_value, action, args)
         return output.getvalue()
 
@@ -328,15 +373,21 @@ class OutputCompatibilityTests(IsolatedTest):
     def test_open_output_is_byte_compatible(self):
         output = io.StringIO()
         result = {"id": "ABCDEF1234567890", "url": "https://x.com/home"}
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), mock.patch.object(cdp, "http", return_value=result), contextlib.redirect_stdout(output):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "http", return_value=result),
+            contextlib.redirect_stdout(output),
+        ):
             cdp.perform_action(self.record_value, "new", ["https://x.com/home"])
         self.assertEqual(output.getvalue(), "ABCDEF1234567890 https://x.com/home\n")
 
     def test_open_sends_the_whole_url_to_chrome(self):
         url = "https://www.example.com/rooms/1?check_in=2026-11-24&check_out=2026-11-27&q=a%26b#f"
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-                mock.patch.object(cdp, "http", return_value={"id": "T", "url": url}) as http, \
-                contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "http", return_value={"id": "T", "url": url}) as http,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             cdp.perform_action(self.record_value, "new", [url])
         path = http.call_args.args[1]
         query = path.removeprefix("/json/new?")
@@ -349,7 +400,6 @@ class OutputCompatibilityTests(IsolatedTest):
         self.assertNotEqual(first, second)
         self.assertEqual(Path(first).parent, cdp.state_dir() / "shots")
         self.assertEqual(stat.S_IMODE(Path(first).parent.stat().st_mode), 0o700)
-
 
 
 class FakeConnection:
@@ -370,20 +420,28 @@ class LifecycleTests(IsolatedTest):
     def test_clean_stop_uses_browser_close_and_waits_for_all_conditions(self):
         record = self.record()
         connection = FakeConnection()
+
         def wait_for_release(predicate, timeout):
-            for alive, free, locked, expected in ((True, True, False, False),
-                                                  (False, False, False, False),
-                                                  (False, True, True, False),
-                                                  (False, True, False, True)):
-                with mock.patch.object(cdp, "pid_alive", return_value=alive), \
-                     mock.patch.object(cdp, "port_is_free", return_value=free), \
-                     mock.patch.object(cdp, "profile_locked", return_value=locked):
+            for alive, free, locked, expected in (
+                (True, True, False, False),
+                (False, False, False, False),
+                (False, True, True, False),
+                (False, True, False, True),
+            ):
+                with (
+                    mock.patch.object(cdp, "pid_alive", return_value=alive),
+                    mock.patch.object(cdp, "port_is_free", return_value=free),
+                    mock.patch.object(cdp, "profile_locked", return_value=locked),
+                ):
                     self.assertEqual(predicate(), expected)
             return True
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
-             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
-             mock.patch.object(cdp, "browser_connection", return_value=connection), \
-             mock.patch.object(cdp, "wait_for", side_effect=wait_for_release) as wait:
+
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])),
+            mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}),
+            mock.patch.object(cdp, "browser_connection", return_value=connection),
+            mock.patch.object(cdp, "wait_for", side_effect=wait_for_release) as wait,
+        ):
             cdp.stop_instance(record)
         self.assertEqual(connection.calls, [("Browser.close", {})])
         self.assertTrue(connection.closed)
@@ -392,11 +450,13 @@ class LifecycleTests(IsolatedTest):
     def test_clean_stop_timeout_does_not_signal_without_force(self):
         record = self.record()
         connection = FakeConnection()
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
-             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
-             mock.patch.object(cdp, "browser_connection", return_value=connection), \
-             mock.patch.object(cdp, "wait_for", return_value=False), \
-             mock.patch.object(cdp, "signal_validated") as send_signal:
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])),
+            mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}),
+            mock.patch.object(cdp, "browser_connection", return_value=connection),
+            mock.patch.object(cdp, "wait_for", return_value=False),
+            mock.patch.object(cdp, "signal_validated") as send_signal,
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "did not stop cleanly"):
                 cdp.stop_instance(record)
         send_signal.assert_not_called()
@@ -404,21 +464,25 @@ class LifecycleTests(IsolatedTest):
     def test_force_sends_sigterm_after_clean_stop_timeout(self):
         record = self.record()
         connection = FakeConnection()
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
-             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
-             mock.patch.object(cdp, "browser_connection", return_value=connection), \
-             mock.patch.object(cdp, "wait_for", side_effect=[False, True]), \
-             mock.patch.object(cdp, "signal_validated") as send_signal:
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])),
+            mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}),
+            mock.patch.object(cdp, "browser_connection", return_value=connection),
+            mock.patch.object(cdp, "wait_for", side_effect=[False, True]),
+            mock.patch.object(cdp, "signal_validated") as send_signal,
+        ):
             cdp.stop_instance(record, force=True)
         send_signal.assert_called_once_with(42, record, cdp.signal.SIGTERM)
 
     def test_force_refuses_to_signal_a_reused_pid(self):
         record = self.record()
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
-             mock.patch.object(cdp, "browser_version", return_value=None), \
-             mock.patch.object(cdp, "wait_for", return_value=False), \
-             mock.patch.object(cdp, "process_matches", return_value=False), \
-             mock.patch.object(cdp.os, "kill") as kill:
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])),
+            mock.patch.object(cdp, "browser_version", return_value=None),
+            mock.patch.object(cdp, "wait_for", return_value=False),
+            mock.patch.object(cdp, "process_matches", return_value=False),
+            mock.patch.object(cdp.os, "kill") as kill,
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "changed identity"):
                 cdp.stop_instance(record, force=True)
             kill.assert_not_called()
@@ -427,11 +491,13 @@ class LifecycleTests(IsolatedTest):
         record = self.record()
         connection = mock.Mock()
         connection.cmd.side_effect = OSError("socket closed")
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
-             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
-             mock.patch.object(cdp, "browser_connection", return_value=connection), \
-             mock.patch.object(cdp, "wait_for", side_effect=[False, True]), \
-             mock.patch.object(cdp, "signal_validated") as send_signal:
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])),
+            mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}),
+            mock.patch.object(cdp, "browser_connection", return_value=connection),
+            mock.patch.object(cdp, "wait_for", side_effect=[False, True]),
+            mock.patch.object(cdp, "signal_validated") as send_signal,
+        ):
             cdp.stop_instance(record, force=True)
         send_signal.assert_called_once_with(42, record, cdp.signal.SIGTERM)
 
@@ -439,9 +505,11 @@ class LifecycleTests(IsolatedTest):
         record = self.record()
         connection = mock.Mock()
         connection.cmd.side_effect = OSError("socket closed")
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
-             mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}), \
-             mock.patch.object(cdp, "browser_connection", return_value=connection):
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])),
+            mock.patch.object(cdp, "browser_version", return_value={"webSocketDebuggerUrl": "ws://browser"}),
+            mock.patch.object(cdp, "browser_connection", return_value=connection),
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "could not close"):
                 cdp.stop_instance(record)
 
@@ -449,29 +517,38 @@ class LifecycleTests(IsolatedTest):
         record = self.record()
         target = {"id": "T", "type": "page", "webSocketDebuggerUrl": "ws://page", "url": "x"}
         focus = FakeConnection({"Browser.getWindowForTarget": {"windowId": 7}})
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-             mock.patch.object(cdp, "pick", return_value=target), \
-             mock.patch.object(cdp, "browser_connection", return_value=focus), \
-             contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "pick", return_value=target),
+            mock.patch.object(cdp, "browser_connection", return_value=focus),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             cdp.perform_action(record, "focus", ["T"])
         self.assertEqual(focus.calls, [("Target.activateTarget", {"targetId": "T"})])
 
         maximize = FakeConnection({"Browser.getWindowForTarget": {"windowId": 7}})
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-             mock.patch.object(cdp, "pick", return_value=target), \
-             mock.patch.object(cdp, "browser_connection", return_value=maximize), \
-             contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "pick", return_value=target),
+            mock.patch.object(cdp, "browser_connection", return_value=maximize),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             cdp.perform_action(record, "maximize", ["T"])
-        self.assertEqual(maximize.calls, [
-            ("Target.activateTarget", {"targetId": "T"}),
-            ("Browser.getWindowForTarget", {"targetId": "T"}),
-            ("Browser.setWindowBounds", {"windowId": 7, "bounds": {"windowState": "maximized"}}),
-        ])
+        self.assertEqual(
+            maximize.calls,
+            [
+                ("Target.activateTarget", {"targetId": "T"}),
+                ("Browser.getWindowForTarget", {"targetId": "T"}),
+                ("Browser.setWindowBounds", {"windowId": 7, "bounds": {"windowState": "maximized"}}),
+            ],
+        )
 
     def test_status_reports_verified_process_with_dead_cdp(self):
         cdp.save_registry({"version": 1, "contexts": {"alpha": self.record()}})
-        with mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])), \
-             mock.patch.object(cdp, "browser_version", return_value=None):
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("owned", 42, [42])),
+            mock.patch.object(cdp, "browser_version", return_value=None),
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "PID 42.*not responding"):
                 cdp.lifecycle("alpha", "status")
 
@@ -533,7 +610,9 @@ class DisplayTests(IsolatedTest):
             self.assertNotIn("vnc_view_only", cdp.assign_display("beta", full=True))
 
     def test_changing_the_display_takes_down_a_leftover_xvnc(self):
-        cdp.save_registry({"version": 1, "contexts": {"beta": dict(self.record("beta", port=9228), display=":10", vnc_port=5910)}})
+        cdp.save_registry(
+            {"version": 1, "contexts": {"beta": dict(self.record("beta", port=9228), display=":10", vnc_port=5910)}}
+        )
         with mock.patch.object(cdp, "context_state", return_value="down"), mock.patch.object(cdp, "stop_xvnc") as stop:
             cdp.assign_display("beta", off=True)
         stop.assert_called_once_with(10)
@@ -542,19 +621,26 @@ class DisplayTests(IsolatedTest):
         self.fake_pid(90, ["Xvnc", ":10"])
         (self.xtmp / ".X10-lock").write_text("90\n")
         (self.xtmp / ".X11-unix" / "X10").write_text("")
+
         def comes_back(*args, **kwargs):
             (self.xtmp / ".X10-lock").write_text("90\n")
             (self.xtmp / ".X11-unix" / "X10").write_text("")
-        with mock.patch.object(cdp, "stop_xvnc", side_effect=lambda n: cdp.clear_stale_display(n)) as stop, \
-             mock.patch.object(cdp.subprocess, "Popen", side_effect=comes_back) as popen, \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)):
+
+        with (
+            mock.patch.object(cdp, "stop_xvnc", side_effect=lambda n: cdp.clear_stale_display(n)) as stop,
+            mock.patch.object(cdp.subprocess, "Popen", side_effect=comes_back) as popen,
+            mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)),
+        ):
             cdp.ensure_xvnc(10, view_only=True)
         stop.assert_called_once_with(10)
         self.assertIn("-AcceptKeyEvents=0", popen.call_args.args[0])
         self.fake_pid(91, ["Xvnc", ":11", *cdp.xvnc_view_only_args()])
         (self.xtmp / ".X11-lock").write_text("91\n")
-        with mock.patch.object(cdp, "stop_xvnc") as stop, mock.patch.object(cdp.subprocess, "Popen") as popen, \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)):
+        with (
+            mock.patch.object(cdp, "stop_xvnc") as stop,
+            mock.patch.object(cdp.subprocess, "Popen") as popen,
+            mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)),
+        ):
             cdp.ensure_xvnc(11, view_only=True)
         stop.assert_not_called()
         popen.assert_not_called()
@@ -562,14 +648,18 @@ class DisplayTests(IsolatedTest):
     def test_vnc_control_expires_on_its_own(self):
         record = dict(self.record(), display=":10", vnc_view_only=True)
         values = {p: "0" for p in cdp.VIEW_ONLY_PARAMS}
+
         def fake_run(argv, **kwargs):
             if "-set" in argv:
                 param, value = argv[-1].split("=")
                 values[param] = value
             return mock.Mock(returncode=0, stdout=values.get(argv[-1], "") + "\n", stderr="")
-        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
-             mock.patch.object(cdp.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(cdp.subprocess, "Popen") as timer:
+
+        with (
+            mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)),
+            mock.patch.object(cdp.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(cdp.subprocess, "Popen") as timer,
+        ):
             self.assertEqual(cdp.vnc_control(record, "alpha", "on", 15), "on")
             self.assertIn("vnc-control expire", timer.call_args.args[0][-1])
             self.assertEqual(cdp.vnc_control(record, "alpha", "expire"), "on", "must stay open before the deadline")
@@ -581,11 +671,15 @@ class DisplayTests(IsolatedTest):
 
     def test_view_only_xvnc_refuses_input_from_vnc_clients(self):
         self.fake_pid(90, ["Xvnc", ":10"])
+
         def comes_up(args, **kwargs):
             (self.xtmp / ".X10-lock").write_text("90\n")
             (self.xtmp / ".X11-unix" / "X10").write_text("")
-        with mock.patch.object(cdp.subprocess, "Popen", side_effect=comes_up) as popen, \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)):
+
+        with (
+            mock.patch.object(cdp.subprocess, "Popen", side_effect=comes_up) as popen,
+            mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)),
+        ):
             cdp.ensure_xvnc(10, view_only=True)
         argv = popen.call_args.args[0]
         for param in ("-AcceptKeyEvents=0", "-AcceptPointerEvents=0", "-AcceptCutText=0"):
@@ -596,31 +690,41 @@ class DisplayTests(IsolatedTest):
         with self.assertRaisesRegex(cdp.HBrowserError, "no view-only display"):
             cdp.vnc_control(dict(self.record(), display=":10"), "alpha", "on")
         record = dict(self.record(), display=":10", vnc_view_only=True)
-        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="1\n", stderr="")) as run:
+        with (
+            mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)),
+            mock.patch.object(
+                cdp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="1\n", stderr="")
+            ) as run,
+        ):
             self.assertEqual(cdp.vnc_control(record, "alpha", "on"), "on")
         sets = [c.args[0] for c in run.call_args_list if "-set" in c.args[0]]
         self.assertIn(["vncconfig", "-display", ":10", "-set", "AcceptKeyEvents=1"], sets)
         # vncconfig exits 0 even when Xvnc rejects the change: what counts is the value read back.
-        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="0\n", stderr="")):
+        with (
+            mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)),
+            mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="0\n", stderr="")),
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "could not set"):
                 cdp.vnc_control(record, "alpha", "on")
 
     def launch(self, record):
-        with mock.patch.object(cdp, "inspect_process", return_value=("down", None, [])), \
-             mock.patch.object(cdp, "profile_lock_state", return_value="free"), \
-             mock.patch.object(cdp, "ensure_xvnc") as xvnc, \
-             mock.patch.object(cdp.subprocess, "Popen") as popen, \
-             mock.patch.object(cdp, "wait_for", return_value=True):
+        with (
+            mock.patch.object(cdp, "inspect_process", return_value=("down", None, [])),
+            mock.patch.object(cdp, "profile_lock_state", return_value="free"),
+            mock.patch.object(cdp, "ensure_xvnc") as xvnc,
+            mock.patch.object(cdp.subprocess, "Popen") as popen,
+            mock.patch.object(cdp, "wait_for", return_value=True),
+        ):
             cdp.start_instance(record)
         return xvnc, popen.call_args
 
     def test_chrome_starts_on_its_xvnc_with_gpu_flags_or_on_the_physical_screen(self):
         xvnc, call = self.launch(dict(self.record(), display=":10", vnc_port=5910))
         xvnc.assert_called_once_with(10, view_only=False)
-        self.assertEqual(self.launch(dict(self.record(), display=":10", vnc_port=5910, vnc_view_only=True))[0].call_args,
-                         mock.call(10, view_only=True))
+        self.assertEqual(
+            self.launch(dict(self.record(), display=":10", vnc_port=5910, vnc_view_only=True))[0].call_args,
+            mock.call(10, view_only=True),
+        )
         self.assertEqual(call.kwargs["env"]["DISPLAY"], ":10")
         self.assertNotIn("XAUTHORITY", call.kwargs["env"])
         self.assertIn("--use-angle=vulkan", call.args[0])
@@ -649,12 +753,16 @@ class DisplayTests(IsolatedTest):
         (self.xtmp / ".X10-lock").write_text("77\n")
         (self.xtmp / ".X11-unix" / "X10").write_text("")
         self.fake_pid(90, ["Xvnc", ":10"])
+
         def xvnc_comes_up(args, **kwargs):
             self.assertFalse((self.xtmp / ".X10-lock").exists(), "stale lock must go before launching")
             (self.xtmp / ".X10-lock").write_text("90\n")
             (self.xtmp / ".X11-unix" / "X10").write_text("")
-        with mock.patch.object(cdp.subprocess, "Popen", side_effect=xvnc_comes_up) as popen, \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)) as keymap:
+
+        with (
+            mock.patch.object(cdp.subprocess, "Popen", side_effect=xvnc_comes_up) as popen,
+            mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=0)) as keymap,
+        ):
             cdp.ensure_xvnc(10)
         self.assertEqual(popen.call_args.args[0][:2], ["Xvnc", ":10"])
         self.assertIn("-localhost", popen.call_args.args[0])
@@ -686,22 +794,28 @@ class DisplayTests(IsolatedTest):
         self.assertFalse(cdp.pid_alive(77))
 
     def test_wrong_keyboard_layout_is_an_error_not_silent(self):
-        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="bad")):
+        with (
+            mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)),
+            mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="bad")),
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "setxkbmap"):
                 cdp.ensure_xvnc(10)
 
     def test_xvnc_survives_when_chrome_refuses_to_stop(self):
-        with mock.patch.object(cdp, "stop_instance", side_effect=cdp.HBrowserError("did not stop cleanly")), \
-             mock.patch.object(cdp, "stop_xvnc") as stop_xvnc:
+        with (
+            mock.patch.object(cdp, "stop_instance", side_effect=cdp.HBrowserError("did not stop cleanly")),
+            mock.patch.object(cdp, "stop_xvnc") as stop_xvnc,
+        ):
             with self.assertRaises(cdp.HBrowserError):
                 cdp.stop_context(dict(self.record(), display=":10"))
         stop_xvnc.assert_not_called()
 
     def test_stop_takes_down_xvnc_only_after_chrome_and_only_for_own_displays(self):
         order = []
-        with mock.patch.object(cdp, "stop_instance", side_effect=lambda r, force=False: order.append("chrome")), \
-             mock.patch.object(cdp, "stop_xvnc", side_effect=lambda n: order.append(n)):
+        with (
+            mock.patch.object(cdp, "stop_instance", side_effect=lambda r, force=False: order.append("chrome")),
+            mock.patch.object(cdp, "stop_xvnc", side_effect=lambda n: order.append(n)),
+        ):
             cdp.stop_context(dict(self.record(), display=":10"))
             cdp.stop_context(self.record())
         self.assertEqual(order, ["chrome", 10, "chrome"])
@@ -709,13 +823,23 @@ class DisplayTests(IsolatedTest):
     def test_maximize_on_xvnc_sets_explicit_bounds(self):
         target = {"id": "T", "type": "page", "webSocketDebuggerUrl": "ws://page", "url": "x"}
         connection = FakeConnection({"Browser.getWindowForTarget": {"windowId": 7}})
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-             mock.patch.object(cdp, "pick", return_value=target), \
-             mock.patch.object(cdp, "browser_connection", return_value=connection), \
-             contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "pick", return_value=target),
+            mock.patch.object(cdp, "browser_connection", return_value=connection),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             cdp.perform_action(dict(self.record(), display=":10"), "maximize", ["T"])
-        self.assertEqual(connection.calls[-1], ("Browser.setWindowBounds", {"windowId": 7, "bounds": {
-            "left": 0, "top": 0, "width": cdp.SCREEN_WIDTH, "height": cdp.SCREEN_HEIGHT}}))
+        self.assertEqual(
+            connection.calls[-1],
+            (
+                "Browser.setWindowBounds",
+                {
+                    "windowId": 7,
+                    "bounds": {"left": 0, "top": 0, "width": cdp.SCREEN_WIDTH, "height": cdp.SCREEN_HEIGHT},
+                },
+            ),
+        )
 
     def test_xrun_refuses_physical_screen_contexts_and_runs_on_the_own_display(self):
         with self.assertRaisesRegex(cdp.HBrowserError, "no display of its own"):
@@ -723,8 +847,10 @@ class DisplayTests(IsolatedTest):
         with mock.patch.object(cdp, "xvnc_state", return_value=("down", None)):
             with self.assertRaisesRegex(cdp.HBrowserError, "not running"):
                 cdp.xrun(dict(self.record(), display=":10"), "alpha", "true")
-        with mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)), \
-             mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=3)) as run:
+        with (
+            mock.patch.object(cdp, "xvnc_state", return_value=("owned", 90)),
+            mock.patch.object(cdp.subprocess, "run", return_value=mock.Mock(returncode=3)) as run,
+        ):
             self.assertEqual(cdp.xrun(dict(self.record(), display=":10"), "alpha", "xdotool key a"), 3)
         self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], ":10")
 
@@ -736,8 +862,10 @@ class SandboxTests(IsolatedTest):
         self.addCleanup(os.environ.pop, "HBROWSER_SANDBOX_ROOT", None)
         os.environ["HBROWSER_X_TMP"] = str(Path(self.temp.name) / "xtmp")
         self.addCleanup(os.environ.pop, "HBROWSER_X_TMP", None)
-        patches = [mock.patch.object(cdp, "context_state", return_value="down"),
-                   mock.patch.object(cdp, "port_is_free", return_value=True)]
+        patches = [
+            mock.patch.object(cdp, "context_state", return_value="down"),
+            mock.patch.object(cdp, "port_is_free", return_value=True),
+        ]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -755,8 +883,10 @@ class SandboxTests(IsolatedTest):
         slug, start = self.start()
         self.assertRegex(slug, r"^sbx-[a-z0-9]{8}$")
         record = cdp.load_registry()["contexts"][slug]
-        self.assertEqual((record["owner"], record["purpose"], record["sandbox"], record["active"]),
-                         ("claude", "buscar depto", True, True))
+        self.assertEqual(
+            (record["owner"], record["purpose"], record["sandbox"], record["active"]),
+            ("claude", "buscar depto", True, True),
+        )
         self.assertIn(cdp.display_number(record), range(50, 90))
         self.assertTrue(Path(record["data_dir"]).is_relative_to(cdp.sandbox_root()))
         start.assert_called_once()
@@ -765,11 +895,19 @@ class SandboxTests(IsolatedTest):
         self.assertFalse(prefs["translate"]["enabled"])
 
     def test_soft_cap_refuses_without_closing_anything(self):
-        registry = {"version": 1, "contexts": {f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True)
-                                               for i in range(cdp.MAX_CHROME - 1)}}
+        registry = {
+            "version": 1,
+            "contexts": {
+                f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True)
+                for i in range(cdp.MAX_CHROME - 1)
+            },
+        }
         cdp.save_registry(registry)
-        with mock.patch.object(cdp, "context_state", return_value="up"), \
-             mock.patch.object(cdp, "start_instance") as start, mock.patch.object(cdp, "stop_context") as stop:
+        with (
+            mock.patch.object(cdp, "context_state", return_value="up"),
+            mock.patch.object(cdp, "start_instance") as start,
+            mock.patch.object(cdp, "stop_context") as stop,
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, f"soft cap {cdp.MAX_CHROME}"):
                 cdp.start_sandbox("claude", "otra")
         start.assert_not_called()
@@ -777,31 +915,40 @@ class SandboxTests(IsolatedTest):
         self.assertEqual(len(cdp.load_registry()["contexts"]), cdp.MAX_CHROME - 1)
 
     def test_failed_start_is_rolled_back(self):
-        with mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("Chrome did not become healthy")), \
-             mock.patch.object(cdp, "stop_context"), mock.patch.object(cdp, "profile_locked", return_value=False):
+        with (
+            mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("Chrome did not become healthy")),
+            mock.patch.object(cdp, "stop_context"),
+            mock.patch.object(cdp, "profile_locked", return_value=False),
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "healthy"):
                 cdp.start_sandbox("claude", "x")
-        (slug, record), = cdp.load_registry()["contexts"].items()
+        ((slug, record),) = cdp.load_registry()["contexts"].items()
         self.assertFalse(record["active"])
         self.assertFalse(Path(record["data_dir"]).exists())
 
     def test_stop_during_start_never_leaves_an_unreachable_chrome(self):
         real_lock, sneaked = cdp.context_lock, []
+
         def stop_sneaks_in(slug, exclusive):
             if not sneaked:
                 sneaked.append(slug)
                 self.stop_cleanly(slug)
             return real_lock(slug, exclusive)
-        with mock.patch.object(cdp, "context_lock", side_effect=stop_sneaks_in), \
-             mock.patch.object(cdp, "start_instance") as start:
+
+        with (
+            mock.patch.object(cdp, "context_lock", side_effect=stop_sneaks_in),
+            mock.patch.object(cdp, "start_instance") as start,
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "stopped while starting"):
                 cdp.start_sandbox("claude", "x")
         start.assert_not_called()
 
     def test_failed_rollback_is_reported_not_swallowed(self):
-        with mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("Chrome did not become healthy")), \
-             mock.patch.object(cdp, "stop_context", side_effect=cdp.HBrowserError("profile remains locked")), \
-             contextlib.redirect_stderr(io.StringIO()) as err:
+        with (
+            mock.patch.object(cdp, "start_instance", side_effect=cdp.HBrowserError("Chrome did not become healthy")),
+            mock.patch.object(cdp, "stop_context", side_effect=cdp.HBrowserError("profile remains locked")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
             with self.assertRaisesRegex(cdp.HBrowserError, "healthy"):
                 cdp.start_sandbox("claude", "x")
         self.assertIn("rollback", err.getvalue())
@@ -809,11 +956,16 @@ class SandboxTests(IsolatedTest):
 
     def test_cap_counts_sandboxes_still_starting_and_only_live_contexts(self):
         contexts = {"alpha": self.record("alpha"), "old": self.record("old", active=False, port=9224)}
-        contexts.update({f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True) for i in range(4)})
+        contexts.update(
+            {f"sbx-{i:08d}": dict(self.record(f"sbx-{i:08d}", port=9300 + i), sandbox=True) for i in range(4)}
+        )
         cdp.save_registry({"version": 1, "contexts": contexts})
         states = {"alpha": "up", "old": "up", "default": "down"}
-        with mock.patch.object(cdp, "context_state", side_effect=lambda r: states[r["data_dir"].rsplit("/", 1)[-1]]
-                               if r["port"] != 9222 else states["default"]):
+        with mock.patch.object(
+            cdp,
+            "context_state",
+            side_effect=lambda r: states[r["data_dir"].rsplit("/", 1)[-1]] if r["port"] != 9222 else states["default"],
+        ):
             self.assertEqual(cdp.running_contexts(), 1)
         self.assertEqual(cdp.active_sandboxes(cdp.load_registry()), 4)
 
@@ -895,8 +1047,10 @@ class HelpTests(IsolatedTest):
 
     def test_a_human_marking_done_releases_the_waiter_and_clears_the_request(self):
         cdp.request_help("alpha", self.record(), "enter the 2FA code", 60)
-        with mock.patch.object(cdp.time, "sleep", side_effect=lambda s: cdp.mark_help_done("alpha")), \
-             contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(cdp.time, "sleep", side_effect=lambda s: cdp.mark_help_done("alpha")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             self.assertEqual(cdp.wait_for_help("alpha", 60), 0)
         self.assertIsNone(cdp.pending_help("alpha"))
 
@@ -929,7 +1083,13 @@ class HelpTests(IsolatedTest):
 
 
 def page(target_id, url):
-    return {"id": target_id, "title": target_id, "url": url, "type": "page", "webSocketDebuggerUrl": "ws://" + target_id}
+    return {
+        "id": target_id,
+        "title": target_id,
+        "url": url,
+        "type": "page",
+        "webSocketDebuggerUrl": "ws://" + target_id,
+    }
 
 
 class TargetSelectionTests(unittest.TestCase):
@@ -980,11 +1140,13 @@ class CookieTests(IsolatedTest):
     def test_cookies_without_target_read_profile_without_touching_tabs(self):
         connection = FakeConnection({"Storage.getCookies": {"cookies": self.COOKIES}})
         output = io.StringIO()
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-             mock.patch.object(cdp, "pages", return_value=[page("A", "https://one.test/"), page("B", "https://x/")]), \
-             mock.patch.object(cdp, "browser_connection", return_value=connection), \
-             mock.patch.object(cdp, "CDP") as page_connection, \
-             contextlib.redirect_stdout(output):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "pages", return_value=[page("A", "https://one.test/"), page("B", "https://x/")]),
+            mock.patch.object(cdp, "browser_connection", return_value=connection),
+            mock.patch.object(cdp, "CDP") as page_connection,
+            contextlib.redirect_stdout(output),
+        ):
             cdp.perform_action(self.record(), "cookies", ["https://app.example.com"])
         self.assertEqual([c["name"] for c in json.loads(output.getvalue())], ["host", "dom"])
         page_connection.assert_not_called()
@@ -996,17 +1158,25 @@ class CookieTests(IsolatedTest):
                 cdp.perform_action(self.record(), "cookies", [])
 
     def test_partitioned_cookies_are_not_sent_as_first_party(self):
-        cookie = {"name": "partitioned", "value": "x", "domain": ".example.com", "path": "/", "secure": True,
-                  "partitionKey": {"topLevelSite": "https://other.example", "hasCrossSiteAncestor": False}}
+        cookie = {
+            "name": "partitioned",
+            "value": "x",
+            "domain": ".example.com",
+            "path": "/",
+            "secure": True,
+            "partitionKey": {"topLevelSite": "https://other.example", "hasCrossSiteAncestor": False},
+        }
         self.assertFalse(cdp.cookie_matches(cookie, "https://app.example.com"))
 
     def test_cookies_with_target_keep_per_page_lookup(self):
         connection = FakeConnection({"Network.getCookies": {"cookies": [{"name": "a"}]}})
         output = io.StringIO()
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-             mock.patch.object(cdp, "pages", return_value=[page("A", "https://one.test/"), page("B", "https://x/")]), \
-             mock.patch.object(cdp, "CDP", return_value=connection), \
-             contextlib.redirect_stdout(output):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "pages", return_value=[page("A", "https://one.test/"), page("B", "https://x/")]),
+            mock.patch.object(cdp, "CDP", return_value=connection),
+            contextlib.redirect_stdout(output),
+        ):
             cdp.perform_action(self.record(), "cookies", ["https://one.test/", "B"])
         self.assertEqual(connection.calls, [("Network.getCookies", {"urls": ["https://one.test/"]})])
 
@@ -1018,14 +1188,23 @@ class CookieTests(IsolatedTest):
     def test_wrapper_argv_without_target_fails_for_every_page_action(self):
         # The wrapper passes "" when no target is given (hbrowser: "${2:-}").
         tabs = [page("A", "https://one.test/"), page("B", "https://x/")]
-        for action, args in (("nav", ["-", ""]), ("eval", ["-", ""]), ("click", ["-", ""]), ("key", ["k", ""]),
-                             ("type", ["-", ""]),
-                             ("title", [""]), ("shot-auto", [""]), ("focus", [""])):
-            with self.subTest(action=action), \
-                 mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-                 mock.patch.object(cdp, "pages", return_value=tabs), \
-                 mock.patch.object(cdp, "CDP") as page_connection, \
-                 mock.patch.object(cdp, "browser_connection") as browser:
+        for action, args in (
+            ("nav", ["-", ""]),
+            ("eval", ["-", ""]),
+            ("click", ["-", ""]),
+            ("key", ["k", ""]),
+            ("type", ["-", ""]),
+            ("title", [""]),
+            ("shot-auto", [""]),
+            ("focus", [""]),
+        ):
+            with (
+                self.subTest(action=action),
+                mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+                mock.patch.object(cdp, "pages", return_value=tabs),
+                mock.patch.object(cdp, "CDP") as page_connection,
+                mock.patch.object(cdp, "browser_connection") as browser,
+            ):
                 with self.assertRaisesRegex(cdp.HBrowserError, "no target given"):
                     cdp.perform_action(self.record(), action, args)
                 page_connection.assert_not_called()
@@ -1037,11 +1216,13 @@ class InputTests(IsolatedTest):
 
     def run_action(self, action, args, focused_editable=True, point=None):
         connection = FakeConnection({"Runtime.evaluate": {"result": {"value": point or focused_editable}}})
-        with mock.patch.object(cdp, "verified_instance", return_value=(1, {})), \
-             mock.patch.object(cdp, "pages", return_value=[page("A", "https://x/")]), \
-             mock.patch.object(cdp, "CDP", return_value=connection), \
-             mock.patch.object(cdp.time, "sleep"), \
-             contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(cdp, "verified_instance", return_value=(1, {})),
+            mock.patch.object(cdp, "pages", return_value=[page("A", "https://x/")]),
+            mock.patch.object(cdp, "CDP", return_value=connection),
+            mock.patch.object(cdp.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             cdp.perform_action(self.record(), action, args)
         return [(method, params) for method, params in connection.calls if method.startswith("Input.")]
 
