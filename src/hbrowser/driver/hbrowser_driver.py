@@ -1377,6 +1377,9 @@ def sandbox_command(args: list[str]) -> None:
 
 
 HELP_POLL_SECONDS = 2
+# Between asking and waiting the caller notifies a person, which takes a moment:
+# the request must not expire before its waiter arrives.
+HELP_NOTIFY_GRACE = 30
 
 
 def help_path(slug: str) -> Path:
@@ -1395,7 +1398,7 @@ def request_help(slug: str, record: dict, reason: str, timeout: int) -> dict:
         "reason": validate_text("reason", reason),
         "owner": record.get("owner", ""),
         "since": int(time.time()),
-        "deadline": int(time.time()) + timeout,
+        "deadline": int(time.time()) + timeout + HELP_NOTIFY_GRACE,
         "done": False,
     }
     ensure_private_dir(help_path(slug).parent)
@@ -1566,7 +1569,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise HBrowserError(f"usage: hbrowser [-c name] {action}")
             lifecycle(slug, action, force=args == ["--force"])
             return 0
-        if action in ("help-request", "help-wait", "help-cancel"):
+        if action in ("help-request", "help-wait", "help-cancel", "help-done"):
             with resolved_context(slug, exclusive=False) as record:
                 pass
             if action == "help-request":
@@ -1577,6 +1580,10 @@ def main(argv: list[str] | None = None) -> int:
             if action == "help-wait":
                 require_args(args, 1, "help-wait <timeout-seconds>")
                 return wait_for_help(slug, int(args[0]))
+            if action == "help-done":
+                mark_help_done(slug)
+                print(f"help request for '{slug}' marked as done")
+                return 0
             cancel_help(slug)
             return 0
         if action == "vnc-control":
